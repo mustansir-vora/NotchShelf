@@ -1,0 +1,101 @@
+import SwiftUI
+
+/// Observable state that drives the notch's SwiftUI views.
+@MainActor
+final class NotchViewModel: ObservableObject {
+    enum State { case collapsed, expanded }
+
+    enum Activity: Equatable {
+        case none
+        case hud(HUDEvent)
+        case media
+        case shelf(Int)
+        case dragHint
+    }
+
+    enum DropZone { case shelf, airDrop }
+
+    @Published var state: State = .collapsed
+    @Published var tab: NotchTab = AppSettings.shared.lastTab {
+        didSet { AppSettings.shared.lastTab = tab }
+    }
+    /// Size of the hardware notch (or of the virtual pill on Macs without one).
+    @Published var notchSize = CGSize(width: 185, height: 32)
+    @Published var hasNotch = true
+    @Published var activity: Activity = .none
+    @Published var isHovering = false
+    /// True while something that isn't from our own shelf is being dragged anywhere on screen.
+    @Published var incomingDrag = false
+    @Published var dropZone: DropZone?
+    /// Frame of the AirDrop drop zone in hosting-view coordinates (top-left origin).
+    @Published var airDropFrame: CGRect = .zero
+
+    // MARK: Geometry
+
+    var isExpanded: Bool { state == .expanded }
+
+    /// Radius of the concave "ears" where the notch meets the top edge of the screen.
+    var earRadius: CGFloat { hasNotch ? (isExpanded ? 14 : 7) : 0 }
+    private let collapsedEar: CGFloat = 7
+
+    var bottomRadius: CGFloat {
+        if isExpanded { return 26 }
+        return hasNotch ? 11 : collapsedSize.height / 2
+    }
+
+    var topOffset: CGFloat { hasNotch ? 0 : 5 }
+
+    /// Height of the expanded header row, which sits beside the hardware notch.
+    var headerHeight: CGFloat { hasNotch ? max(notchSize.height, 30) : 36 }
+
+    var expandedSize: CGSize {
+        CGSize(width: max(720, notchSize.width + 530), height: headerHeight + 196)
+    }
+
+    /// Width of the gap in the middle of the collapsed notch (the camera housing).
+    var centerWidth: CGFloat {
+        if hasNotch { return notchSize.width }
+        return activity == .none ? notchSize.width : 40
+    }
+
+    var sideWidth: CGFloat {
+        switch activity {
+        case .none: return 0
+        case .hud(let event):
+            if event.kind.isMessage || hudStyle == .expanded { return 0 }
+            switch event.kind {
+            case .volume, .brightness:
+                if hudStyle == .linear { return AppSettings.shared.hudShowPercent ? 98 : 84 }
+                return 62
+            default: return 66
+            }
+        case .media: return notchSize.height + 14
+        case .shelf, .dragHint: return notchSize.height + 6
+        }
+    }
+
+    var collapsedSize: CGSize {
+        let ears = hasNotch ? collapsedEar * 2 : 0
+        if case .hud(let event) = activity {
+            if event.kind.isMessage {
+                return CGSize(width: max(centerWidth + 90, 250) + ears, height: notchSize.height + 34)
+            }
+            if hudStyle == .expanded {
+                return CGSize(width: max(centerWidth + 150, 320) + ears, height: notchSize.height + 54)
+            }
+        }
+        return CGSize(width: centerWidth + sideWidth * 2 + ears, height: notchSize.height)
+    }
+
+    var currentSize: CGSize { isExpanded ? expandedSize : collapsedSize }
+
+    var hudStyle: HUDStyle { AppSettings.shared.hudStyle }
+
+    /// The view the user is looking at (a file drag always shows the shelf).
+    var visibleTab: NotchTab { incomingDrag && AppSettings.shared.shelfEnabled ? .shelf : tab }
+
+    /// On Macs without a notch the idle pill can be hidden until it has something to show.
+    var isIdleHidden: Bool {
+        !hasNotch && AppSettings.shared.hideIdlePill && !isExpanded && activity == .none && !isHovering
+    }
+}

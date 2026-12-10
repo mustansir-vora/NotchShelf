@@ -1,0 +1,103 @@
+# Builds NotchShelf on every push to main, publishes the DMG as a GitHub release, and points
+# the README's download link at it. The README commit this pushes is marked [skip ci], and
+# pushes made with the workflow token don't start new runs, so it doesn't loop.
+name: Build installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One build at a time. If several pushes land during a build, only the newest waits its turn.
+concurrency:
+  group: build-installer
+  cancel-in-progress: false
+
+env:
+  KEEP_BUILDS: 15
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Build the app
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          ./scripts/build-app.sh
+          codesign --verify --deep --strict build/NotchShelf.app
+          lipo -archs build/NotchShelf.app/Contents/MacOS/NotchShelf
+
+      - name: Make the disk image
+        run: ./scripts/make-dmg.sh
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: build-${{ github.run_number }}
+        run: |
+          {
+            echo "Built from $(git rev-parse --short HEAD):"
+            echo
+            git log -1 --format=%B "$GITHUB_SHA"
+            echo
+            echo "Open the DMG and drag NotchShelf onto Applications. The app isn't notarised, so the first time you open it, allow it under System Settings › Privacy & Security › Open Anyway."
+          } > release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A re-run of the same build: replace its file.
+            gh release upload "$TAG" build/NotchShelf.dmg --clobber
+          else
+            gh release create "$TAG" build/NotchShelf.dmg \
+              --target "$GITHUB_SHA" \
+              --title "NotchShelf build $GITHUB_RUN_NUMBER" \
+              --notes-file release-notes.md \
+              --latest
+          fi
+
+      - name: Remove old builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 300 --json tagName,createdAt \
+            --jq "[.[] | select(.tagName | startswith(\"build-\"))] | sort_by(.createdAt) | reverse | .[$KEEP_BUILDS:] | .[].tagName" |
+          while read -r old; do
+            echo "Deleting $old"
+            gh release delete "$old" --yes --cleanup-tag
+          done
+
+      - name: Point the README at this build
+        env:
+          TAG: build-${{ github.run_number }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Apply the change to the newest main, retrying if someone pushes in between.
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            git checkout -B main origin/main
+            python3 scripts/update-readme-download.py "$GITHUB_REPOSITORY" "$TAG" "$GITHUB_RUN_NUMBER" "$GITHUB_SHA"
+            if git diff --quiet -- README.md; then
+              echo "README already points at $TAG"
+              exit 0
+            fi
+            git add README.md
+            git commit -m "Point download link at build $GITHUB_RUN_NUMBER [skip ci]"
+            if git push origin main; then
+              exit 0
+            fi
+            sleep $((attempt * 3))
+          done
+          echo "Couldn't push the README update" >&2
+          exit 1
