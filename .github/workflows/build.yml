@@ -41,7 +41,9 @@ jobs:
           lipo -archs build/NotchShelf.app/Contents/MacOS/NotchShelf
 
       - name: Make the disk image
-        run: ./scripts/make-dmg.sh
+        run: |
+          ./scripts/make-dmg.sh
+          hdiutil verify build/NotchShelf.dmg
 
       - name: Publish the release
         env:
