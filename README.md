@@ -9,7 +9,7 @@ It is written from scratch in Swift and SwiftUI. It has no third-party dependenc
 ## Download
 
 <!-- download:start -->
-**[Download NotchShelf.dmg](https://github.com/mustansir-vora/NotchShelf/releases/download/build-3/NotchShelf.dmg)**: build 3, from commit [`d01c95b`](https://github.com/mustansir-vora/NotchShelf/commit/d01c95b0233b829758da6c52e4c1266affdebfa2), built 11 December 2026.
+**[Download NotchShelf.dmg](https://github.com/mustansir-vora/NotchShelf/releases/download/build-4/NotchShelf.dmg)**: build 4, from commit [`a43ffaa`](https://github.com/mustansir-vora/NotchShelf/commit/a43ffaad0bd5016837eb57facf1ed2b6d728cbdf), built 11 December 2026.
 <!-- download:end -->
 
 Every push to `main` builds a new installer, and the link above is updated to point to it. The 15 most recent builds stay on the [Releases](https://github.com/mustansir-vora/NotchShelf/releases) page. NotchShelf needs macOS 14 or later on an Apple silicon Mac.
