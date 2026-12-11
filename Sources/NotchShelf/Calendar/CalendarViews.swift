@@ -9,16 +9,31 @@ struct CalendarCard: View {
     var compact = false
     @ObservedObject private var settings = AppSettings.shared
 
+    private var monthView: Bool { settings.calendarMonthView }
+
     var body: some View {
         WidgetCard {
             switch calendar.access {
             case .granted:
                 VStack(spacing: 4) {
                     header
-                    DayWheel(calendar: calendar, compact: compact)
-                        .frame(height: compact ? 48 : 56)
-                    Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1)
-                    DayEventsList(calendar: calendar, compact: compact)
+                    // Day view: the wheel with the selected day's events below. Month view: the
+                    // whole month, filling the space the events used.
+                    ZStack(alignment: .top) {
+                        if monthView {
+                            MonthGrid(calendar: calendar, compact: compact)
+                                .transition(Self.swap)
+                        } else {
+                            VStack(spacing: 4) {
+                                DayWheel(calendar: calendar, compact: compact)
+                                    .frame(height: compact ? 48 : 56)
+                                Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1)
+                                DayEventsList(calendar: calendar, compact: compact)
+                            }
+                            .transition(Self.swap)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
             case .notDetermined, .denied:
                 VStack(spacing: 6) {
@@ -47,16 +62,25 @@ struct CalendarCard: View {
         .onAppear { calendar.refreshAccess() }
     }
 
+    /// Day view and month view fade into each other, growing slightly from the top.
+    private static let swap = AnyTransition.opacity.combined(with: .scale(scale: 0.96, anchor: .top))
+
     private var header: some View {
         HStack(spacing: 6) {
             Text(calendar.selectedDay.formatted(compact ? .dateTime.month(.abbreviated) : .dateTime.month(.wide).year()))
                 .font(.system(size: 11, weight: .bold))
                 .foregroundStyle(.white)
+                .lineLimit(1)
                 .contentTransition(.numericText())
                 .animation(.snappy, value: calendar.selectedDay)
-            Text(relativeDay)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.white.opacity(0.45))
+            // The month grid already marks the day, so the month view drops this label.
+            if !monthView {
+                Text(relativeDay)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(1)
+                    .transition(.opacity)
+            }
             Spacer(minLength: 0)
             if calendar.selectedDay != calendar.today {
                 Button { calendar.goToToday() } label: {
@@ -70,20 +94,67 @@ struct CalendarCard: View {
                 .buttonStyle(.plain)
                 .transition(.opacity.combined(with: .scale(scale: 0.8)))
             }
-            if !compact {
-                Button { calendar.openCalendarApp() } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.7))
-                        .frame(width: 18, height: 16)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.1)))
+            if monthView {
+                HStack(spacing: 2) {
+                    HeaderIconButton(symbol: "chevron.left", help: "Previous month") { calendar.stepMonth(-1) }
+                    HeaderIconButton(symbol: "chevron.right", help: "Next month") { calendar.stepMonth(1) }
                 }
-                .buttonStyle(.plain)
-                .help("Open Calendar to add an event")
+                .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            }
+            viewToggle
+            if !compact {
+                HeaderIconButton(symbol: "plus", help: "Open Calendar to add an event") { calendar.openCalendarApp() }
             }
         }
         .frame(height: 16)
         .animation(.snappy(duration: 0.2), value: calendar.selectedDay == calendar.today)
+    }
+
+    /// Switches between the day wheel with events and the month grid. The narrow card has room
+    /// for one button that flips the view; the wider one shows both choices.
+    @ViewBuilder
+    private var viewToggle: some View {
+        if compact {
+            HeaderIconButton(symbol: monthView ? "list.bullet" : "calendar",
+                             help: monthView ? "Show the day and its events" : "Show the whole month") {
+                CalendarCard.setMonthView(!monthView)
+            }
+        } else {
+            HStack(spacing: 0) {
+                toggleSegment("list.bullet", selected: !monthView, help: "Day and its events") {
+                    CalendarCard.setMonthView(false)
+                }
+                toggleSegment("calendar", selected: monthView, help: "Whole month") {
+                    CalendarCard.setMonthView(true)
+                }
+            }
+            .padding(1)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.08)))
+        }
+    }
+
+    private func toggleSegment(_ symbol: String, selected: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.white.opacity(selected ? 1 : 0.45))
+                .frame(width: 20, height: 14)
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(Color.white.opacity(selected ? 0.2 : 0)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    /// Shows or hides the month grid, with a tick and the swap animation. The choice is kept.
+    static func setMonthView(_ on: Bool) {
+        let settings = AppSettings.shared
+        guard settings.calendarMonthView != on else { return }
+        Haptics.play(.alignment)
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+            settings.calendarMonthView = on
+        }
     }
 
     private var relativeDay: String {
@@ -95,6 +166,211 @@ struct CalendarCard: View {
         default:
             return calendar.selectedDay.formatted(compact ? .dateTime.weekday(.abbreviated).day()
                                                           : .dateTime.weekday(.wide).day())
+        }
+    }
+}
+
+/// A small square button in the calendar header.
+private struct HeaderIconButton: View {
+    let symbol: String
+    let help: String
+    let action: () -> Void
+    @LocalState private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.white.opacity(hovering ? 0.95 : 0.7))
+                .frame(width: 18, height: 16)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(hovering ? 0.18 : 0.1)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(help)
+    }
+}
+
+// MARK: - Month grid
+
+/// The whole month as a grid of days, starting on the user's first day of the week. Days
+/// with events carry a dot. Click a day to select it, and click it again to see its events
+/// in the day view. Scroll or swipe over the grid, or use the header arrows, to change month.
+struct MonthGrid: View {
+    @ObservedObject var calendar: CalendarModel
+    var compact = false
+    @ObservedObject private var settings = AppSettings.shared
+    @StateObject private var scroller = MonthScroller()
+
+    var body: some View {
+        let days = CalendarModel.monthGrid(containing: calendar.selectedDay)
+        let weeks = max(1, days.count / 7)
+        let system = Calendar.current
+        let month = system.dateInterval(of: .month, for: calendar.selectedDay)?.start ?? calendar.selectedDay
+        let tint = settings.accentHighlight
+        VStack(spacing: compact ? 1 : 2) {
+            HStack(spacing: 0) {
+                ForEach(Array(weekdayLabels.enumerated()), id: \.offset) { _, label in
+                    Text(label)
+                        .font(.system(size: compact ? 7.5 : 8.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.4))
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .frame(height: 11)
+
+            ZStack {
+                GeometryReader { geo in
+                    let rowHeight = geo.size.height / CGFloat(weeks)
+                    let columnWidth = geo.size.width / 7
+                    let size = max(12, min(26, rowHeight - 1, columnWidth - 2))
+                    // Narrow columns (the card beside a playing track) need a smaller number.
+                    let fontSize: CGFloat = columnWidth < 24 ? 9 : (size >= 22 ? 11.5 : 10)
+                    VStack(spacing: 0) {
+                        ForEach(0..<weeks, id: \.self) { week in
+                            HStack(spacing: 0) {
+                                ForEach(0..<7, id: \.self) { column in
+                                    let day = days[week * 7 + column]
+                                    let selected = day == calendar.selectedDay
+                                    MonthDayCell(day: day,
+                                                 inMonth: system.isDate(day, equalTo: month, toGranularity: .month),
+                                                 isSelected: selected,
+                                                 isToday: day == calendar.today,
+                                                 hasEvents: calendar.busyDays.contains(day),
+                                                 tint: tint,
+                                                 size: size,
+                                                 fontSize: fontSize)
+                                        .frame(width: columnWidth, height: rowHeight)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { MonthGrid.tap(day, calendar: calendar) }
+                                        .help(selected ? "Click again to see this day's events" : "")
+                                }
+                            }
+                        }
+                    }
+                }
+                .id(month)
+                .transition(.push(from: calendar.movedForward ? .trailing : .leading))
+            }
+            .clipped()
+            .animation(.spring(response: 0.36, dampingFraction: 0.9), value: month)
+        }
+        .contentShape(Rectangle())
+        .onHover { scroller.hovering = $0 }
+        .onAppear { scroller.attach(calendar) }
+        .onDisappear { scroller.detach() }
+    }
+
+    /// Weekday initials in the order the grid uses.
+    private var weekdayLabels: [String] {
+        let system = Calendar.current
+        let symbols = compact ? system.veryShortStandaloneWeekdaySymbols
+                              : system.shortStandaloneWeekdaySymbols.map { $0.uppercased() }
+        let first = system.firstWeekday - 1
+        return Array(symbols[first...] + symbols[..<first])
+    }
+
+    /// A click selects the day; a click on the day already selected opens the day view for it.
+    static func tap(_ day: Date, calendar: CalendarModel) {
+        if Calendar.current.isDate(day, inSameDayAs: calendar.selectedDay) {
+            CalendarCard.setMonthView(false)
+        } else {
+            calendar.select(day)
+        }
+    }
+}
+
+private struct MonthDayCell: View {
+    let day: Date
+    let inMonth: Bool
+    let isSelected: Bool
+    let isToday: Bool
+    let hasEvents: Bool
+    let tint: Color
+    /// Diameter of the day's circle.
+    let size: CGFloat
+    let fontSize: CGFloat
+
+    var body: some View {
+        ZStack {
+            if isSelected {
+                Circle().fill(tint)
+                    .shadow(color: tint.opacity(0.5), radius: 4)
+            } else if isToday {
+                Circle().strokeBorder(tint, lineWidth: 1.2)
+            }
+            Text("\(Calendar.current.component(.day, from: day))")
+                .font(.system(size: fontSize, weight: isSelected || isToday ? .bold : .semibold,
+                              design: .rounded).monospacedDigit())
+                .foregroundStyle(textColor)
+                .offset(y: -1)
+            if hasEvents {
+                Circle()
+                    .fill(isSelected ? Color.white.opacity(0.85) : (inMonth ? Color.white.opacity(0.5) : Color.white.opacity(0.22)))
+                    .frame(width: 3, height: 3)
+                    .offset(y: size / 2 - 3.5)
+            }
+        }
+        .frame(width: size, height: size)
+        .animation(.easeOut(duration: 0.15), value: isSelected)
+    }
+
+    private var textColor: Color {
+        if isSelected { return .white }
+        if isToday { return tint }
+        return .white.opacity(inMonth ? 0.85 : 0.25)
+    }
+}
+
+/// Changes month from scrolling over the grid: one month per mouse-wheel notch, or per swipe
+/// of about 40 points on a trackpad. The coast after a swipe is ignored, so a flick moves a
+/// month or two rather than racing through the year.
+@MainActor
+final class MonthScroller: ObservableObject {
+    var hovering = false
+    static let threshold: CGFloat = 40
+    private weak var calendar: CalendarModel?
+    private var monitor: Any?
+    private var accumulated: CGFloat = 0
+
+    func attach(_ calendar: CalendarModel) {
+        self.calendar = calendar
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.hovering else { return false }
+                self.scroll(event)
+                return true
+            }
+            return handled ? nil : event
+        }
+    }
+
+    func detach() {
+        hovering = false
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+
+    func scroll(_ event: NSEvent) {
+        if event.phase == .began { accumulated = 0 }
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        let delta = abs(dx) >= abs(dy) ? dx : dy
+        guard delta != 0 else { return }
+        if event.hasPreciseScrollingDeltas {
+            guard event.momentumPhase.isEmpty else { return }
+            accumulated += delta
+            if accumulated <= -Self.threshold {
+                calendar?.stepMonth(1)
+                accumulated = 0
+            } else if accumulated >= Self.threshold {
+                calendar?.stepMonth(-1)
+                accumulated = 0
+            }
+        } else {
+            calendar?.stepMonth(delta < 0 ? 1 : -1)
         }
     }
 }

@@ -98,6 +98,8 @@ final class AppSettings: ObservableObject {
     @Pref("mediaEnabled") var mediaEnabled = true
     @Pref("mediaLiveActivity") var mediaLiveActivity = true
     @Pref("showCalendar") var showCalendar = true
+    /// The calendar card shows the whole month instead of the day wheel and its events.
+    @Pref("calendarMonthView") var calendarMonthView = false
 
     // HUDs
     @Pref("volumeHUD") var volumeHUD = true

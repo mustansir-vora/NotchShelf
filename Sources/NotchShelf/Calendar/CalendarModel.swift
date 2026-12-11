@@ -88,10 +88,14 @@ final class CalendarModel: ObservableObject {
 
     var today: Date { calendar.startOfDay(for: Date()) }
 
+    /// Whether the last change of day went forward in time (the month view slides that way).
+    private(set) var movedForward = true
+
     /// Selects a day; every change of day gives a haptic tick.
     func select(_ day: Date) {
         let day = calendar.startOfDay(for: day)
         guard day != selectedDay else { return }
+        movedForward = day > selectedDay
         selectedDay = day
         Haptics.play(.alignment)
         loadWindowIfNeeded()
@@ -114,6 +118,28 @@ final class CalendarModel: ObservableObject {
         calendar.date(byAdding: .day, value: index, to: today) ?? today
     }
 
+    // MARK: Month view
+
+    /// Moves the selection by whole months, keeping the day of the month where the new month
+    /// has it (31 January goes to the last day of February).
+    func stepMonth(_ months: Int) {
+        guard let day = calendar.date(byAdding: .month, value: months, to: selectedDay) else { return }
+        select(day)
+    }
+
+    /// The days the month grid shows for the month containing `day`: whole weeks, starting on
+    /// the user's first day of the week, so the first row can begin in the previous month and
+    /// the last can run into the next. Four to six weeks.
+    static func monthGrid(containing day: Date, calendar: Calendar = .current) -> [Date] {
+        guard let month = calendar.dateInterval(of: .month, for: day),
+              let length = calendar.range(of: .day, in: .month, for: day)?.count else { return [] }
+        let first = calendar.startOfDay(for: month.start)
+        let lead = (calendar.component(.weekday, from: first) - calendar.firstWeekday + 7) % 7
+        let weeks = (lead + length + 6) / 7
+        guard let start = calendar.date(byAdding: .day, value: -lead, to: first) else { return [] }
+        return (0..<weeks * 7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
+    }
+
     // MARK: Loading
 
     func reload() {
@@ -129,10 +155,7 @@ final class CalendarModel: ObservableObject {
             busyDays = []
             return
         }
-        if !force, let range = cachedRange,
-           let low = calendar.date(byAdding: .day, value: 10, to: range.start),
-           let high = calendar.date(byAdding: .day, value: -10, to: range.end),
-           selectedDay >= low, selectedDay < high {
+        if !force, let range = cachedRange, Self.window(range, serves: selectedDay, calendar: calendar) {
             return
         }
         guard let start = calendar.date(byAdding: .day, value: -45, to: selectedDay),
@@ -151,6 +174,18 @@ final class CalendarModel: ObservableObject {
                 location: event.location,
                 calendarName: event.calendar?.title ?? "")
         })
+    }
+
+    /// Whether a loaded window still serves `day`: the day isn't near either end of it (so the
+    /// wheel can move a few days without reloading), and the day's whole month grid is inside it.
+    /// A window loaded around a day (45 days back, 46 on) always serves that day.
+    static func window(_ range: DateInterval, serves day: Date, calendar: Calendar) -> Bool {
+        guard let low = calendar.date(byAdding: .day, value: 10, to: range.start),
+              let high = calendar.date(byAdding: .day, value: -10, to: range.end),
+              day >= low, day < high else { return false }
+        let grid = monthGrid(containing: day, calendar: calendar)
+        guard let first = grid.first, let last = grid.last else { return false }
+        return first >= range.start && last < range.end
     }
 
     private func setCachedEvents(_ list: [CalendarEvent]) {
@@ -200,6 +235,9 @@ final class CalendarModel: ObservableObject {
             sample("4", "Dentist", 2, 9, 10, .purple),
             sample("5", "Team offsite", 5, 9, 17, .blue),
             sample("6", "Flight to Lisbon", -1, 7, 10, .teal),
+            sample("7", "Quarterly planning", 9, 14, 16, .blue),
+            sample("8", "Holiday party", 13, 19, 23, .pink),
+            sample("9", "Car service", -7, 8, 9, .gray),
         ])
         updateDayEvents()
     }

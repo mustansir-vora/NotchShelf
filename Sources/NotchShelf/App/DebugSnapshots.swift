@@ -73,6 +73,8 @@ enum DebugSnapshots {
             notch.vm.dropZone = nil
             notch.vm.incomingDrag = false
             notch.expand(tab: .home, pin: true)
+            // Keep Home open through its snapshots even if the real pointer passes the notch.
+            notch.lockInteraction()
             await wait(0.8)
             snap(notch.debugContentView, to: dir, name: "7-expanded-home")
             let accentBefore = AppSettings.shared.hudMatchAccent
@@ -119,6 +121,37 @@ enum DebugSnapshots {
             model.media.debugShow(nil)
             await wait(0.6)
             snap(notch.debugContentView, to: dir, name: "7j-home-closed")
+            // Month view: the grid replaces the wheel and the events, at each of the three widths.
+            let monthBefore = settings.calendarMonthView
+            CalendarCard.setMonthView(true)
+            await wait(0.8)
+            snap(notch.debugContentView, to: dir, name: "7k-month-closed")
+            model.calendar.step(9)
+            await wait(0.6)
+            snap(notch.debugContentView, to: dir, name: "7l-month-other-day")
+            model.calendar.stepMonth(1)
+            await wait(0.12)
+            snap(notch.debugContentView, to: dir, name: "7m-month-sliding")
+            await wait(0.8)
+            snap(notch.debugContentView, to: dir, name: "7m2-month-next")
+            model.calendar.goToToday()
+            track.isPlaying = false
+            model.media.debugShow(track)
+            await wait(1.2)
+            snap(notch.debugContentView, to: dir, name: "7n-month-paused-half")
+            AppSettings.shared.hudMatchAccent = true
+            track.isPlaying = true
+            model.media.debugShow(track)
+            await wait(0.9)
+            snap(notch.debugContentView, to: dir, name: "7o-month-playing-compact")
+            AppSettings.shared.hudMatchAccent = false
+            CalendarCard.setMonthView(false)
+            await wait(0.12)
+            snap(notch.debugContentView, to: dir, name: "7p-back-to-day-mid")
+            await wait(0.8)
+            snap(notch.debugContentView, to: dir, name: "7q-back-to-day")
+            settings.calendarMonthView = monthBefore
+            notch.unlockInteraction()
             model.media.debugResume()
             AppSettings.shared.hudMatchAccent = accentBefore
             model.calendar.refreshAccess()

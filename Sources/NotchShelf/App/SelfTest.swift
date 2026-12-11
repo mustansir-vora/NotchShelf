@@ -158,6 +158,147 @@ enum SelfTest {
         }
     }
 
+    private static func monthViewTests() async {
+        func date(_ y: Int, _ m: Int, _ d: Int, _ cal: Calendar = .current) -> Date {
+            cal.date(from: DateComponents(year: y, month: m, day: d)) ?? Date()
+        }
+        var sunday = Calendar(identifier: .gregorian)
+        sunday.firstWeekday = 1
+        var monday = sunday
+        monday.firstWeekday = 2
+
+        // Every month of 2026 and 2027, with the week starting on Sunday and on Monday.
+        var problems: [String] = []
+        for cal in [sunday, monday] {
+            for year in 2026...2027 {
+                for month in 1...12 {
+                    let mid = date(year, month, 15, cal)
+                    let grid = CalendarModel.monthGrid(containing: mid, calendar: cal)
+                    let length = cal.range(of: .day, in: .month, for: mid)?.count ?? 0
+                    let inMonth = grid.filter { cal.isDate($0, equalTo: mid, toGranularity: .month) }
+                    let consecutive = zip(grid, grid.dropFirst()).allSatisfy {
+                        cal.dateComponents([.day], from: $0, to: $1).day == 1
+                    }
+                    let ok = grid.count % 7 == 0 && (28...42).contains(grid.count)
+                        && cal.component(.weekday, from: grid[0]) == cal.firstWeekday
+                        && inMonth.count == length && consecutive
+                        // No row lies wholly outside the month.
+                        && cal.isDate(grid[6], equalTo: mid, toGranularity: .month)
+                        && cal.isDate(grid[grid.count - 7], equalTo: mid, toGranularity: .month)
+                    if !ok { problems.append("\(year)-\(month) (week starts day \(cal.firstWeekday))") }
+                }
+            }
+        }
+        report("month grid: whole weeks from the first weekday, each day of the month once, no empty rows",
+               problems.isEmpty, problems.joined(separator: ", "))
+
+        let february = date(2026, 2, 10, sunday)
+        let bySunday = CalendarModel.monthGrid(containing: february, calendar: sunday)
+        let byMonday = CalendarModel.monthGrid(containing: february, calendar: monday)
+        let august = CalendarModel.monthGrid(containing: date(2026, 8, 20, sunday), calendar: sunday)
+        report("February 2026 takes four rows from Sunday and five from Monday; August 2026 takes six",
+               bySunday.count == 28 && bySunday.first == date(2026, 2, 1, sunday)
+                   && byMonday.count == 35 && byMonday.first == date(2026, 1, 26, monday)
+                   && august.count == 42,
+               "\(bySunday.count / 7), \(byMonday.count / 7) and \(august.count / 7) rows")
+
+        // Events are loaded for a window of days. A day well inside the window used to count as
+        // covered even when its month grid began before the window, leaving those days without dots.
+        let cal = Calendar.current
+        let windowStart = date(2026, 12, 1)
+        let window = DateInterval(start: windowStart, end: cal.date(byAdding: .day, value: 91, to: windowStart) ?? windowStart)
+        let tenIn = cal.date(byAdding: .day, value: 10, to: windowStart) ?? windowStart
+        report("a loaded window that misses part of the month grid is reloaded",
+               !CalendarModel.window(window, serves: tenIn, calendar: cal))
+        var uncovered: [Date] = []
+        for c in [cal, sunday, monday] {
+            var day = date(2026, 1, 1, c)
+            while day < date(2028, 1, 1, c) {
+                if let start = c.date(byAdding: .day, value: -45, to: day),
+                   let end = c.date(byAdding: .day, value: 46, to: day),
+                   !CalendarModel.window(DateInterval(start: start, end: end), serves: day, calendar: c) {
+                    uncovered.append(day)
+                }
+                day = c.date(byAdding: .day, value: 1, to: day) ?? day.addingTimeInterval(86_400)
+            }
+        }
+        report("a freshly loaded window holds the whole month grid of its day, for every day of two years",
+               uncovered.isEmpty, uncovered.prefix(3).map { $0.formatted(date: .abbreviated, time: .omitted) }.joined(separator: ", "))
+
+        // Changing month keeps the day of the month where it can.
+        let model = AppModel.shared.calendar
+        var steps: [String] = []
+        func check(_ from: Date, _ months: Int, _ expected: Date) {
+            model.select(from)
+            model.stepMonth(months)
+            if model.selectedDay != expected {
+                steps.append("\(from.formatted(date: .abbreviated, time: .omitted)) \(months > 0 ? "+" : "")\(months) → \(model.selectedDay.formatted(date: .abbreviated, time: .omitted))")
+            }
+        }
+        check(date(2027, 1, 31), 1, date(2027, 2, 28))
+        check(date(2027, 3, 31), 1, date(2027, 4, 30))
+        check(date(2027, 3, 31), -1, date(2027, 2, 28))
+        check(date(2028, 1, 31), 1, date(2028, 2, 29))
+        check(date(2026, 12, 15), 1, date(2027, 1, 15))
+        check(date(2027, 1, 15), -1, date(2026, 12, 15))
+        report("the month arrows keep the day of the month, or the month's last day", steps.isEmpty, steps.joined(separator: "; "))
+
+        // Scrolling over the grid.
+        model.goToToday()
+        let scroller = MonthScroller()
+        scroller.attach(model)
+        func monthsFromToday() -> Int {
+            let a = cal.dateComponents([.year, .month], from: model.today)
+            let b = cal.dateComponents([.year, .month], from: model.selectedDay)
+            return ((b.year ?? 0) - (a.year ?? 0)) * 12 + (b.month ?? 0) - (a.month ?? 0)
+        }
+        func scrollEvent(_ amount: Int32, precise: Bool, momentum: Bool = false) -> NSEvent? {
+            guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: precise ? .pixel : .line,
+                                   wheelCount: 1, wheel1: amount, wheel2: 0, wheel3: 0) else { return nil }
+            if precise { cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1) }
+            if momentum { cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 2) }
+            return NSEvent(cgEvent: cg)
+        }
+        if let notch = scrollEvent(-1, precise: false), let back = scrollEvent(1, precise: false),
+           let swipe = scrollEvent(-15, precise: true), let coast = scrollEvent(-200, precise: true, momentum: true) {
+            scroller.scroll(notch)
+            scroller.scroll(notch)
+            let afterNotches = monthsFromToday()
+            scroller.scroll(back)
+            let afterBack = monthsFromToday()
+            scroller.scroll(swipe)
+            scroller.scroll(swipe)
+            let partSwipe = monthsFromToday()
+            scroller.scroll(swipe)
+            let fullSwipe = monthsFromToday()
+            scroller.scroll(coast)
+            let afterCoast = monthsFromToday()
+            report("each mouse-wheel notch over the grid moves one month", afterNotches == 2 && afterBack == 1,
+                   "+\(afterNotches), then back to +\(afterBack)")
+            report("a trackpad swipe moves a month per 40 pt and ignores the coast",
+                   partSwipe == 1 && fullSwipe == 2 && afterCoast == 2,
+                   "30 pt: +\(partSwipe - 1), 45 pt: +\(fullSwipe - 1), coast: +\(afterCoast - fullSwipe)")
+        } else {
+            report("each mouse-wheel notch over the grid moves one month", false, "couldn't make scroll events")
+        }
+        scroller.detach()
+
+        // The toggle, and clicking days in the grid.
+        let settings = AppSettings.shared
+        let saved = settings.calendarMonthView
+        model.goToToday()
+        CalendarCard.setMonthView(true)
+        report("the month view choice is kept", UserDefaults.standard.bool(forKey: "calendarMonthView"))
+        let other = cal.date(byAdding: .day, value: 3, to: model.selectedDay) ?? model.selectedDay
+        MonthGrid.tap(other, calendar: model)
+        let firstClick = model.selectedDay == other && settings.calendarMonthView
+        MonthGrid.tap(other, calendar: model)
+        report("clicking a day selects it, and clicking it again shows its events",
+               firstClick && !settings.calendarMonthView && model.selectedDay == other)
+        settings.calendarMonthView = saved
+        model.goToToday()
+    }
+
     private static func pointerTests() async {
         let notch = AppModel.shared.notch
         let frame = notch.debugScreenFrame
@@ -289,6 +430,7 @@ enum SelfTest {
         await pointerTests()
         await dayWheelTests()
         await homeLayoutTests()
+        await monthViewTests()
         report("battery readable", BatteryMonitor.read() != nil, BatteryMonitor.read().map { "\($0.percent)% plugged=\($0.pluggedIn)" } ?? "desktop Mac")
     }
 }
