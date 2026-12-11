@@ -91,6 +91,7 @@ struct ExpandedNotchView: View {
         case .home: HomeView(model: model)
         case .shelf: ShelfTabView(vm: vm, store: model.shelf)
         case .clipboard: ClipboardTabView(store: model.clipboard)
+        case .tools: ToolsTabView(center: ToolCenter.shared)
         }
     }
 }

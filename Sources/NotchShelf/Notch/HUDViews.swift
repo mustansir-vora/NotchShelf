@@ -40,6 +40,12 @@ struct CollapsedNotchView: View {
                         .font(.system(size: 12, weight: .bold, design: .rounded))
                         .foregroundStyle(.white.opacity(0.85))
                 }
+            case .tool(let activity):
+                sides {
+                    LiveActivityPieceView(piece: activity.leading)
+                } trailing: {
+                    LiveActivityPieceView(piece: activity.trailing)
+                }
             case .dragHint:
                 sides {
                     Image(systemName: "tray.and.arrow.down.fill")

@@ -31,7 +31,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
         let panel = self.panel ?? makePanel()
         self.panel = panel
         state.query = ""
-        state.favoritesOnly = false
+        state.pinnedOnly = false
         state.selectedID = state.filtered(store.items).first?.id
 
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
@@ -79,9 +79,9 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
         return panel
     }
 
-    private func pick(_ item: ClipboardItem) {
+    private func pick(_ item: ClipboardItem, plain: Bool = false) {
         hide()
-        AppModel.shared.pickClipboardItem(item)
+        AppModel.shared.pickClipboardItem(item, plain: plain)
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -120,7 +120,9 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
             if !items.isEmpty { state.selectedID = items[previous].id }
             return true
         case kVK_Return, kVK_ANSI_KeypadEnter:
-            if let index { pick(items[index]) } else if let first = items.first { pick(first) }
+            // ⌥↩ pastes without formatting.
+            let plain = event.modifierFlags.contains(.option)
+            if let index { pick(items[index], plain: plain) } else if let first = items.first { pick(first, plain: plain) }
             return true
         default:
             if event.modifierFlags.contains(.command), let characters = event.charactersIgnoringModifiers,
@@ -128,9 +130,9 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
                 pick(items[digit - 1])
                 return true
             }
-            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "f",
+            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "p",
                let index, items.indices.contains(index) {
-                store.toggleFavorite(items[index])
+                store.togglePin(items[index])
                 return true
             }
             return false
@@ -154,7 +156,7 @@ private struct ClipboardPanelView: View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(.white)
                 Spacer()
-                Text("↩ paste · ↑↓ move · ⌘F favorite · esc close")
+                Text("↩ paste · ⌥↩ plain text · ⌘P pin · esc close")
                     .font(.system(size: 10))
                     .foregroundStyle(.white.opacity(0.4))
             }
@@ -177,52 +179,8 @@ private struct ClipboardPanelView: View {
         .onChange(of: state.query) { _, _ in
             state.selectedID = state.filtered(store.items).first?.id
         }
-        .onChange(of: state.favoritesOnly) { _, _ in
+        .onChange(of: state.pinnedOnly) { _, _ in
             state.selectedID = state.filtered(store.items).first?.id
         }
-    }
-}
-
-// MARK: - Global hotkey
-
-/// System-wide keyboard shortcut via Carbon (no Accessibility permission needed).
-final class HotKey {
-    private var reference: EventHotKeyRef?
-    private let identifier: UInt32
-    private static var handlers: [UInt32: () -> Void] = [:]
-    private static var nextIdentifier: UInt32 = 1
-    private static var handlerInstalled = false
-
-    init?(keyCode: Int, modifiers: Int, handler: @escaping () -> Void) {
-        Self.installHandler()
-        identifier = Self.nextIdentifier
-        Self.nextIdentifier += 1
-        let hotKeyID = EventHotKeyID(signature: OSType(0x4E_53_48_46), id: identifier)  // 'NSHF'
-        let status = RegisterEventHotKey(UInt32(keyCode), UInt32(modifiers), hotKeyID,
-                                         GetApplicationEventTarget(), 0, &reference)
-        guard status == noErr else { return nil }
-        Self.handlers[identifier] = handler
-    }
-
-    func unregister() {
-        if let reference { UnregisterEventHotKey(reference) }
-        reference = nil
-        Self.handlers[identifier] = nil
-    }
-
-    deinit { unregister() }
-
-    private static func installHandler() {
-        guard !handlerInstalled else { return }
-        handlerInstalled = true
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
-            var hotKeyID = EventHotKeyID()
-            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-                              nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
-            let id = hotKeyID.id
-            DispatchQueue.main.async { HotKey.handlers[id]?() }
-            return noErr
-        }, 1, &spec, nil, nil)
     }
 }

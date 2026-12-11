@@ -23,7 +23,6 @@ final class AppModel {
     private let battery = BatteryMonitor()
     private let capsLock = CapsLockMonitor()
     private let keyTap = MediaKeyTap()
-    private var hotKey: HotKey?
     private var statusItem: StatusItemController?
     private var settingsWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
@@ -46,8 +45,17 @@ final class AppModel {
         dragMonitor.start()
 
         if settings.mediaEnabled { media.start() }
+        media.refreshPlayers()
         clipboard.start()
         startSystemMonitors()
+        ShortcutCenter.shared.register(.init(
+            id: "clipboard.panel", title: "Open clipboard history", defaultShortcut: .clipboardDefault,
+            isActive: { [weak self] in
+                guard let self else { return false }
+                return self.settings.clipboardEnabled && self.settings.clipboardHotkey
+            },
+            handler: { [weak self] in self?.clipboardPanel.toggle() }))
+        ToolCenter.shared.start()
         applySettings()
 
         statusItem = StatusItemController(model: self)
@@ -65,6 +73,7 @@ final class AppModel {
 
     func stop() {
         media.stop()
+        for tool in ToolCenter.shared.tools where tool.isRunning { tool.stop() }
         accessTimer?.invalidate()
         keyTap.stop()
     }
@@ -75,16 +84,11 @@ final class AppModel {
         // Media helper process
         if settings.mediaEnabled { media.start() } else { media.stop() }
 
-        // Clipboard hotkey ⌘⇧Space
-        if settings.clipboardEnabled && settings.clipboardHotkey {
-            if hotKey == nil {
-                hotKey = HotKey(keyCode: kVK_Space, modifiers: cmdKey | shiftKey) { [weak self] in
-                    MainActor.assumeIsolated { self?.clipboardPanel.toggle() }
-                }
-            }
-        } else {
-            hotKey?.unregister()
-            hotKey = nil
+        // Global shortcuts follow their features' switches; tools start and stop with theirs.
+        // (Deferred: this runs in objectWillChange, before the new values are stored.)
+        DispatchQueue.main.async {
+            ShortcutCenter.shared.refresh()
+            ToolCenter.shared.sync()
         }
 
         syncKeyTap()
@@ -170,9 +174,9 @@ final class AppModel {
 
     // MARK: Clipboard
 
-    func pickClipboardItem(_ item: ClipboardItem) {
+    func pickClipboardItem(_ item: ClipboardItem, plain: Bool = false) {
         Haptics.play(.generic)
-        clipboard.copy(item)
+        clipboard.copy(item, plain: plain)
         if settings.pasteOnSelect && Permissions.accessibilityGranted {
             notch.collapse()
             Task { @MainActor in
@@ -193,7 +197,7 @@ final class AppModel {
             window.title = "NotchShelf Settings"
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
-            window.setContentSize(NSSize(width: 560, height: 520))
+            window.setContentSize(NSSize(width: 640, height: 600))
             window.center()
             settingsWindow = window
         }

@@ -367,6 +367,7 @@ final class NotchController {
             HUDCenter.shared.$current.map { _ in () }.eraseToAnyPublisher(),
             model.media.$info.map { _ in () }.eraseToAnyPublisher(),
             model.shelf.$items.map { _ in () }.eraseToAnyPublisher(),
+            ToolCenter.shared.$activities.map { _ in () }.eraseToAnyPublisher(),
             settings.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
         ]
         Publishers.MergeMany(triggers)
@@ -383,12 +384,19 @@ final class NotchController {
             next = .hud(event)
         } else if vm.incomingDrag && settings.shelfEnabled {
             next = .dragHint
-        } else if settings.mediaEnabled && settings.mediaLiveActivity && model.media.isPlaying {
-            next = .media
-        } else if settings.shelfEnabled && settings.showShelfBadge && !model.shelf.items.isEmpty {
-            next = .shelf(model.shelf.items.count)
         } else {
-            next = .none
+            // Otherwise the most urgent of: tools' live activities, music, the shelf count.
+            var candidates: [(priority: Int, activity: NotchViewModel.Activity)] = []
+            if let tool = ToolCenter.shared.topActivity {
+                candidates.append((tool.priority, .tool(tool)))
+            }
+            if settings.mediaEnabled && settings.mediaLiveActivity && model.media.isPlaying {
+                candidates.append((ActivityPriority.media, .media))
+            }
+            if settings.shelfEnabled && settings.showShelfBadge && !model.shelf.items.isEmpty {
+                candidates.append((ActivityPriority.shelf, .shelf(model.shelf.items.count)))
+            }
+            next = candidates.max { $0.priority < $1.priority }?.activity ?? .none
         }
         guard next != vm.activity else { return }
         withAnimation(.spring(response: 0.4, dampingFraction: 0.78)) {

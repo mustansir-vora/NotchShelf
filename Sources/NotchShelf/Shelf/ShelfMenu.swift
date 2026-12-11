@@ -50,7 +50,8 @@ enum ShelfMenu {
             let convert = NSMenuItem(title: "Convert Image", action: nil, keyEquivalent: "")
             convert.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)
             let submenu = NSMenu()
-            for (title, type) in [("PNG", UTType.png), ("JPEG", .jpeg), ("HEIC", .heic), ("TIFF", .tiff)] {
+            for (title, type) in [("PNG", UTType.png), ("JPEG", .jpeg), ("HEIC", .heic), ("TIFF", .tiff),
+                                  ("BMP", .bmp), ("GIF", .gif)] {
                 submenu.addItem(ClosureMenuItem(title) {
                     let results = urls.compactMap { FileActions.convertImage($0, to: type) }
                     finish(results, store: store, message: "Converted to \(title)")
@@ -74,13 +75,50 @@ enum ShelfMenu {
             })
         }
         if allVideos {
-            menu.addItem(ClosureMenuItem("Compress Video", symbol: "film") {
+            let compress = NSMenuItem(title: "Compress Video", action: nil, keyEquivalent: "")
+            compress.image = NSImage(systemSymbolName: "film", accessibilityDescription: nil)
+            let sizes = NSMenu()
+            for preset in VideoPreset.allCases {
+                sizes.addItem(ClosureMenuItem(preset.title) {
+                    Task { @MainActor in
+                        HUDCenter.shared.message("Compressing video…", symbol: "film", duration: 1.5)
+                        var results: [URL] = []
+                        for url in urls {
+                            if let out = await MediaActions.compressVideo(url, preset: preset) { results.append(out) }
+                        }
+                        finish(results, store: store, message: "Video compressed")
+                    }
+                })
+            }
+            compress.submenu = sizes
+            menu.addItem(compress)
+            menu.addItem(ClosureMenuItem("Make GIF", symbol: "photo.stack") {
                 Task { @MainActor in
+                    HUDCenter.shared.message("Making GIF…", symbol: "photo.stack", duration: 1.5)
                     var results: [URL] = []
                     for url in urls {
-                        if let out = await FileActions.compressVideo(url) { results.append(out) }
+                        if let out = await MediaActions.makeGIF(from: url) { results.append(out) }
                     }
-                    finish(results, store: store, message: "Video compressed")
+                    finish(results, store: store, message: "GIF created")
+                }
+            })
+            menu.addItem(ClosureMenuItem("Extract Audio", symbol: "waveform") {
+                Task { @MainActor in
+                    var results: [URL] = []
+                    var silent = 0
+                    for url in urls {
+                        if !(await MediaActions.hasAudio(url)) {
+                            silent += 1
+                        } else if let out = await MediaActions.extractAudio(url) {
+                            results.append(out)
+                        }
+                    }
+                    if results.isEmpty && silent > 0 {
+                        HUDCenter.shared.message(silent == 1 ? "This video has no sound" : "These videos have no sound",
+                                                 symbol: "speaker.slash.fill")
+                    } else {
+                        finish(results, store: store, message: "Audio saved")
+                    }
                 }
             })
         }
@@ -124,6 +162,12 @@ enum ShelfMenu {
             if !moved.isEmpty {
                 store.remove(urls: urls)
                 store.add(moved)
+            }
+        })
+        menu.addItem(ClosureMenuItem("Save to \(MediaActions.saveFolderName)", symbol: "arrow.down.circle") {
+            let saved = MediaActions.save(urls, to: MediaActions.saveFolder)
+            if !saved.isEmpty {
+                HUDCenter.shared.message("Saved to \(MediaActions.saveFolderName)", symbol: "arrow.down.circle.fill")
             }
         })
         menu.addItem(ClosureMenuItem("Copy to…", symbol: "plus.square.on.square") {

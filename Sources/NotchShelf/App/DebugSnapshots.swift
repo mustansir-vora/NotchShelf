@@ -12,6 +12,11 @@ enum DebugSnapshots {
             let notch = model.notch
             func wait(_ seconds: Double) async { try? await Task.sleep(for: .seconds(seconds)) }
             await wait(1)
+            if ProcessInfo.processInfo.environment["NOTCHSHELF_SNAPSHOT_SET"] == "tools" {
+                await toolSnapshots(model: model, dir: dir)
+                NSApp.terminate(nil)
+                return
+            }
             snap(notch.debugContentView, to: dir, name: "1-collapsed")
 
             let settings = AppSettings.shared
@@ -179,7 +184,7 @@ enum DebugSnapshots {
         }
     }
 
-    private static func snap(_ view: NSView?, to dir: URL, name: String) {
+    static func snap(_ view: NSView?, to dir: URL, name: String) {
         guard let view, let layer = view.layer else { return }
         let scale: CGFloat = 2
         let size = view.bounds.size

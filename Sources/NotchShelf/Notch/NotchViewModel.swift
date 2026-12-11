@@ -11,6 +11,8 @@ final class NotchViewModel: ObservableObject {
         case media
         case shelf(Int)
         case dragHint
+        /// Something a tool shows (focus timer, agent status…).
+        case tool(LiveActivity)
     }
 
     enum DropZone { case shelf, airDrop }
@@ -71,6 +73,7 @@ final class NotchViewModel: ObservableObject {
             }
         case .media: return notchSize.height + 14
         case .shelf, .dragHint: return notchSize.height + 6
+        case .tool(let activity): return activity.sideWidth ?? notchSize.height + 6
         }
     }
 

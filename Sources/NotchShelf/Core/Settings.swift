@@ -36,13 +36,14 @@ struct Pref<Value> {
 }
 
 enum NotchTab: String, CaseIterable, Identifiable {
-    case home, shelf, clipboard
+    case home, shelf, clipboard, tools
     var id: String { rawValue }
     var title: String {
         switch self {
         case .home: return "Home"
         case .shelf: return "Shelf"
         case .clipboard: return "Clipboard"
+        case .tools: return "Tools"
         }
     }
     var symbol: String {
@@ -50,6 +51,7 @@ enum NotchTab: String, CaseIterable, Identifiable {
         case .home: return "house.fill"
         case .shelf: return "tray.full.fill"
         case .clipboard: return "doc.on.clipboard.fill"
+        case .tools: return "square.grid.2x2.fill"
         }
     }
 }
@@ -97,6 +99,8 @@ final class AppSettings: ObservableObject {
     // Home: media + calendar
     @Pref("mediaEnabled") var mediaEnabled = true
     @Pref("mediaLiveActivity") var mediaLiveActivity = true
+    /// Bundle ID of the player Home's Open button launches; empty means Automatic.
+    @Pref("musicPlayerApp") var musicPlayerApp = ""
     @Pref("showCalendar") var showCalendar = true
     /// The calendar card shows the whole month instead of the day wheel and its events.
     @Pref("calendarMonthView") var calendarMonthView = false
@@ -118,6 +122,23 @@ final class AppSettings: ObservableObject {
     @Pref("clipboardHotkey") var clipboardHotkey = true
     @Pref("pasteOnSelect") var pasteOnSelect = false
     @Pref("ignoreConcealed") var ignoreConcealed = true
+    /// Bundle IDs whose copies are never kept.
+    @Pref("clipboardExcludedApps") var clipboardExcludedApps: [String] = ["com.apple.keychainaccess", "com.apple.Passwords"]
+
+    /// Folder for "Save to…" in the shelf menu. Empty means Downloads.
+    @Pref("saveFolderPath") var saveFolderPath = ""
+
+    // Tools (Settings › Tools): IDs of the tools that are switched on.
+    @Pref("enabledTools") var enabledTools: [String] = []
+    @Pref("focusWorkMinutes") var focusWorkMinutes = 25
+    @Pref("focusShortBreakMinutes") var focusShortBreakMinutes = 5
+    @Pref("focusLongBreakMinutes") var focusLongBreakMinutes = 15
+    @Pref("focusSessionsPerRound") var focusSessionsPerRound = 4
+    @Pref("focusAutoStart") var focusAutoStart = false
+    @Pref("focusSound") var focusSound = true
+    @Pref("focusShowInNotch") var focusShowInNotch = true
+    @Pref("statsShowInNotch") var statsShowInNotch = false
+    @Pref("agentsShowInNotch") var agentsShowInNotch = true
 
     var lastTab: NotchTab {
         get { NotchTab(rawValue: lastTabRaw) ?? .home }
@@ -136,6 +157,7 @@ final class AppSettings: ObservableObject {
         case .home: return homeEnabled
         case .shelf: return shelfEnabled
         case .clipboard: return clipboardEnabled
+        case .tools: return !enabledTools.isEmpty
         }
     }
 

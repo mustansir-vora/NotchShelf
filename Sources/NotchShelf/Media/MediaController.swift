@@ -223,9 +223,32 @@ final class MediaController: ObservableObject {
         return NSWorkspace.shared.icon(forFile: url.path)
     }
 
+    // MARK: Opening the player
+
+    /// Music players installed on this Mac, YouTube Music first.
+    @Published private(set) var players: [MusicApp] = []
+
+    /// The player the Open button launches (picked in Settings, or Automatic).
+    var player: MusicApp? {
+        MusicApps.preferred(choice: AppSettings.shared.musicPlayerApp, among: players)
+    }
+
+    /// Looks for installed players again (on launch, and when Settings or the Open button needs them).
+    func refreshPlayers() {
+        let found = MusicApps.installed()
+        if found != players { players = found }
+    }
+
+    /// Opens the app that's playing; with nothing playing, or a player macOS doesn't name as
+    /// an app (a browser tab's audio, say), opens the chosen music player instead.
     func openPlayerApp() {
-        let bundle = (info?.bundleID).flatMap { $0.isEmpty ? nil : $0 } ?? "com.apple.Music"
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        if let bundle = info?.bundleID, !bundle.isEmpty,
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+            return
+        }
+        refreshPlayers()
+        guard let app = player else { return }
+        NSWorkspace.shared.openApplication(at: app.url, configuration: NSWorkspace.OpenConfiguration())
     }
 }

@@ -156,22 +156,6 @@ enum FileActions {
         return CGImageDestinationFinalize(destination) ? destinationURL : nil
     }
 
-    static func compressVideo(_ url: URL) async -> URL? {
-        let asset = AVURLAsset(url: url)
-        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPreset1920x1080) else { return nil }
-        let name = url.deletingPathExtension().lastPathComponent + " (compressed).mp4"
-        let destination = Paths.uniqueURL(in: Paths.outputDirectory(near: url), name: name)
-        session.outputURL = destination
-        session.outputFileType = .mp4
-        session.shouldOptimizeForNetworkUse = true
-        HUDCenter.shared.message("Compressing video…", symbol: "film", duration: 3)
-        let box = UncheckedBox(session)
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            box.value.exportAsynchronously { continuation.resume() }
-        }
-        return session.status == .completed ? destination : nil
-    }
-
     static func removeBackground(_ url: URL) async -> URL? {
         let destinationURL = Paths.uniqueURL(
             in: Paths.outputDirectory(near: url),

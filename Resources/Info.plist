@@ -36,6 +36,12 @@
 	<string>NotchShelf shows your upcoming events in the notch's calendar.</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>NotchShelf shows your upcoming events in the notch's calendar.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>NotchShelf uses the microphone only for features you switch on, such as dictation and recording your voice with screen recordings.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>NotchShelf turns your speech into text for dictation, on your Mac where possible.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>NotchShelf controls music apps and meeting apps when you use their buttons in the notch.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Built from source for personal use.</string>
 </dict>

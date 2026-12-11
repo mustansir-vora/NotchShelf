@@ -18,10 +18,14 @@ struct SettingsView: View {
                 .tabItem { Label("HUD", systemImage: "speaker.wave.2") }
             ClipboardSettings(settings: settings)
                 .tabItem { Label("Clipboard", systemImage: "doc.on.clipboard") }
+            ToolsSettings()
+                .tabItem { Label("Tools", systemImage: "square.grid.2x2") }
+            PrivacySettings()
+                .tabItem { Label("Privacy", systemImage: "hand.raised") }
             AboutSettings()
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 600, height: 560)
+        .frame(width: 640, height: 600)
     }
 }
 
@@ -103,6 +107,16 @@ private struct ShelfSettings: View {
                 .disabled(!settings.basketEnabled)
             }
             Section {
+                LabeledContent("“Save to” folder") {
+                    HStack {
+                        Text(MediaActions.saveFolderName)
+                            .foregroundStyle(.secondary)
+                        Button("Choose…") { chooseSaveFolder() }
+                        if !settings.saveFolderPath.isEmpty {
+                            Button("Use Downloads") { settings.saveFolderPath = "" }
+                        }
+                    }
+                }
                 Button("Open Stash Folder") { NSWorkspace.shared.open(Paths.stash) }
             } footer: {
                 Text("Text, images and links you drop are saved as files in the stash folder.")
@@ -110,17 +124,29 @@ private struct ShelfSettings: View {
         }
         .formStyle(.grouped)
     }
+
+    private func chooseSaveFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = MediaActions.saveFolder
+        panel.prompt = "Use This Folder"
+        if panel.runModal() == .OK, let url = panel.url { settings.saveFolderPath = url.path }
+    }
 }
 
 private struct HomeSettings: View {
     @ObservedObject var settings: AppSettings
     let model: AppModel
     @ObservedObject private var calendar: CalendarModel
+    @ObservedObject private var media: MediaController
 
     init(settings: AppSettings, model: AppModel) {
         self.settings = settings
         self.model = model
         self.calendar = model.calendar
+        self.media = model.media
     }
 
     var body: some View {
@@ -129,7 +155,23 @@ private struct HomeSettings: View {
                 Toggle("Show the media player on Home", isOn: $settings.mediaEnabled)
                 Toggle("Show album art and equalizer beside the notch while music plays", isOn: $settings.mediaLiveActivity)
                     .disabled(!settings.mediaEnabled)
+                Picker("Music app", selection: $settings.musicPlayerApp) {
+                    Text(automaticLabel).tag("")
+                    ForEach(media.players) { app in
+                        Label {
+                            Text(app.name)
+                        } icon: {
+                            Image(nsImage: app.icon).resizable().frame(width: 16, height: 16)
+                        }
+                        .tag(app.bundleID)
+                    }
+                }
+                .disabled(!settings.mediaEnabled)
+                Text("Open on Home launches this app when nothing is playing.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
+            .onAppear { media.refreshPlayers() }
             Section {
                 Toggle("Show the calendar on Home", isOn: $settings.showCalendar)
                 Toggle("Highlight today and the selected day in the accent colour", isOn: $settings.hudMatchAccent)
@@ -159,6 +201,10 @@ private struct HomeSettings: View {
         }
         .formStyle(.grouped)
         .onAppear { calendar.refreshAccess() }
+    }
+    private var automaticLabel: String {
+        guard let first = media.players.first else { return "Automatic" }
+        return "Automatic (\(first.name))"
     }
 }
 
@@ -261,7 +307,32 @@ private struct ClipboardSettings: View {
                 Toggle("Keep clipboard history", isOn: $settings.clipboardEnabled)
                 Stepper("Keep the last \(settings.clipboardLimit) items", value: $settings.clipboardLimit, in: 20...1000, step: 20)
                 Toggle("Ignore passwords and other concealed items", isOn: $settings.ignoreConcealed)
-                Toggle("Open history with ⌘⇧Space", isOn: $settings.clipboardHotkey)
+                Toggle("Open history with a shortcut", isOn: $settings.clipboardHotkey)
+                if settings.clipboardHotkey {
+                    LabeledContent("Shortcut") { ShortcutRecorder(actionID: "clipboard.panel") }
+                }
+            }
+            Section {
+                ForEach(settings.clipboardExcludedApps, id: \.self) { bundleID in
+                    HStack(spacing: 8) {
+                        AppIconView(bundleID: bundleID)
+                        Text(AppIconView.name(for: bundleID))
+                        Spacer()
+                        Button {
+                            settings.clipboardExcludedApps.removeAll { $0 == bundleID }
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .help("Keep copies from this app again")
+                    }
+                }
+                Button("Add App…") { addExcludedApp() }
+            } header: {
+                Text("Don't keep copies from")
+            } footer: {
+                Text("You can also right-click an item in the history to stop keeping copies from its app.")
             }
             Section {
                 Toggle("Paste automatically when picking an item", isOn: $settings.pasteOnSelect)
@@ -274,11 +345,50 @@ private struct ClipboardSettings: View {
                     }
                 }
             } footer: {
-                Text("Favorites are never removed when the history is trimmed or cleared.")
+                Text("Pinned items stay at the top and are never removed when the history is trimmed or cleared. ⌥↩ in the history window pastes without formatting.")
             }
         }
         .formStyle(.grouped)
         .onAppear { trusted = Permissions.accessibilityGranted }
+    }
+
+    private func addExcludedApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Don't Keep Copies"
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            if let id = Bundle(url: url)?.bundleIdentifier, !settings.clipboardExcludedApps.contains(id) {
+                settings.clipboardExcludedApps.append(id)
+            }
+        }
+    }
+}
+
+/// An app's icon from its bundle ID, or a generic one when it isn't installed.
+struct AppIconView: View {
+    let bundleID: String
+
+    var body: some View {
+        Image(nsImage: Self.icon(for: bundleID))
+            .resizable()
+            .frame(width: 18, height: 18)
+    }
+
+    static func icon(for bundleID: String) -> NSImage {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+        return NSWorkspace.shared.icon(for: .application)
+    }
+
+    static func name(for bundleID: String) -> String {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        }
+        return bundleID
     }
 }
 
@@ -299,7 +409,7 @@ private struct AboutSettings: View {
                 Text("• Drag files to the notch to shelve them")
                 Text("• Hover over the notch for Now Playing and your calendar")
                 Text("• Jiggle while dragging to summon the basket")
-                Text("• ⌘⇧Space opens clipboard history")
+                Text("• ⌘⇧Space opens clipboard history (you can change it)")
                 Text("• Right-click any file for conversions, OCR, ZIP and more")
             }
             .font(.callout)

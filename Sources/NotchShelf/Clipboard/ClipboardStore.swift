@@ -13,11 +13,22 @@ struct ClipboardItem: Identifiable, Codable, Equatable {
     var filePaths: [String]?
     var sourceApp: String?
     var sourceBundleID: String?
+    /// Pinned items stay at the top and are never trimmed. (Stored as "favorite".)
     var favorite = false
     var signature: String
+    /// Formatting copied with the text, kept as files in the clips folder.
+    var rtfFile: String?
+    var htmlFile: String?
 
-    var imageURL: URL? { imageFile.map { Paths.clips.appendingPathComponent($0) } }
+    var pinned: Bool { favorite }
+    var isRich: Bool { rtfFile != nil || htmlFile != nil }
     var fileURLs: [URL] { (filePaths ?? []).map { URL(fileURLWithPath: $0) } }
+
+    /// The colour the text spells out (#1E90FF, rgb(…), hsl(…)), if that's all it is.
+    var color: ClipColor? {
+        guard kind == .text, let text, text.count <= 48 else { return nil }
+        return ClipColor(parsing: text)
+    }
 
     var title: String {
         switch kind {
@@ -56,6 +67,24 @@ final class ClipboardStore: ObservableObject {
     private var lastChangeCount = NSPasteboard.general.changeCount
     private var timer: Timer?
     private var imageCache: [UUID: NSImage] = [:]
+    /// Where the history and its images and formatting live. Self-tests use a temporary folder.
+    let historyFile: URL
+    let clipsFolder: URL
+    /// Formatting bigger than this is dropped (the plain text is still kept).
+    static let richLimit = 4 * 1024 * 1024
+
+    init(folder: URL? = nil) {
+        if let folder {
+            historyFile = folder.appendingPathComponent("clipboard.json")
+            clipsFolder = folder.appendingPathComponent("Clips", isDirectory: true)
+            try? FileManager.default.createDirectory(at: clipsFolder, withIntermediateDirectories: true)
+        } else {
+            historyFile = Paths.clipboardFile
+            clipsFolder = Paths.clips
+        }
+    }
+
+    func url(forClip name: String?) -> URL? { name.map { clipsFolder.appendingPathComponent($0) } }
 
     func start() {
         load()
@@ -74,13 +103,21 @@ final class ClipboardStore: ObservableObject {
         lastChangeCount = pasteboard.changeCount
         guard settings.clipboardEnabled else { return }
         let types = pasteboard.types ?? []
-        if types.contains(Self.ownType) { return }
-        if settings.ignoreConcealed, types.contains(where: { Self.concealedTypes.contains($0.rawValue) }) { return }
-        capture(pasteboard, types: types)
+        let app = NSWorkspace.shared.frontmostApplication
+        guard shouldCapture(types: types, from: app?.bundleIdentifier) else { return }
+        capture(pasteboard, types: types, appName: app?.localizedName, bundleID: app?.bundleIdentifier)
     }
 
-    private func capture(_ pasteboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) {
-        let app = NSWorkspace.shared.frontmostApplication
+    /// Whether a copy should go into the history: not NotchShelf's own, not a password or
+    /// other concealed item, and not from an app the user excluded.
+    func shouldCapture(types: [NSPasteboard.PasteboardType], from bundleID: String?) -> Bool {
+        if types.contains(Self.ownType) { return false }
+        if settings.ignoreConcealed, types.contains(where: { Self.concealedTypes.contains($0.rawValue) }) { return false }
+        if let bundleID, settings.clipboardExcludedApps.contains(bundleID) { return false }
+        return true
+    }
+
+    func capture(_ pasteboard: NSPasteboard, types: [NSPasteboard.PasteboardType], appName: String?, bundleID: String?) {
         var item: ClipboardItem?
 
         if types.contains(.fileURL),
@@ -94,6 +131,10 @@ final class ClipboardStore: ObservableObject {
             let isLink = !trimmed.contains(" ") && !trimmed.contains("\n")
                 && (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"))
             item = ClipboardItem(kind: isLink ? .link : .text, text: string, signature: "text:" + Self.hash(Data(string.utf8)))
+            if !isLink {
+                item?.rtfFile = saveRich(pasteboard.data(forType: .rtf), ext: "rtf")
+                item?.htmlFile = saveRich(pasteboard.data(forType: .html), ext: "html")
+            }
         } else if types.contains(.png) || types.contains(.tiff),
                   let image = NSImage(pasteboard: pasteboard),
                   let tiff = image.tiffRepresentation,
@@ -105,14 +146,20 @@ final class ClipboardStore: ObservableObject {
                 return
             }
             let name = UUID().uuidString + ".png"
-            guard (try? png.write(to: Paths.clips.appendingPathComponent(name))) != nil else { return }
+            guard (try? png.write(to: clipsFolder.appendingPathComponent(name))) != nil else { return }
             item = ClipboardItem(kind: .image, imageFile: name, signature: signature)
         }
 
         guard var item else { return }
-        item.sourceApp = app?.localizedName
-        item.sourceBundleID = app?.bundleIdentifier
+        item.sourceApp = appName
+        item.sourceBundleID = bundleID
         insert(item)
+    }
+
+    private func saveRich(_ data: Data?, ext: String) -> String? {
+        guard let data, !data.isEmpty, data.count <= Self.richLimit else { return nil }
+        let name = UUID().uuidString + "." + ext
+        return (try? data.write(to: clipsFolder.appendingPathComponent(name))) != nil ? name : nil
     }
 
     private func insert(_ item: ClipboardItem) {
@@ -121,6 +168,12 @@ final class ClipboardStore: ObservableObject {
             existing.date = Date()
             existing.sourceApp = item.sourceApp ?? existing.sourceApp
             existing.sourceBundleID = item.sourceBundleID ?? existing.sourceBundleID
+            // The same text copied again with formatting takes the newest formatting.
+            if item.isRich {
+                deleteFiles(of: existing, keepImage: true)
+                existing.rtfFile = item.rtfFile
+                existing.htmlFile = item.htmlFile
+            }
             items.insert(existing, at: 0)
         } else {
             items.insert(item, at: 0)
@@ -160,29 +213,44 @@ final class ClipboardStore: ObservableObject {
 
     // MARK: Actions
 
-    /// Puts the item back on the pasteboard and moves it to the top of the history.
-    func copy(_ item: ClipboardItem) {
-        let pasteboard = NSPasteboard.general
+    /// Puts the item back on the pasteboard, with its formatting unless `plain`, and moves it
+    /// to the top of the history.
+    func copy(_ item: ClipboardItem, plain: Bool = false, to pasteboard: NSPasteboard = .general) {
         pasteboard.clearContents()
         switch item.kind {
         case .text, .link:
             pasteboard.setString(item.text ?? "", forType: .string)
+            if !plain {
+                if let url = url(forClip: item.rtfFile), let data = try? Data(contentsOf: url) {
+                    pasteboard.setData(data, forType: .rtf)
+                }
+                if let url = url(forClip: item.htmlFile), let data = try? Data(contentsOf: url) {
+                    pasteboard.setData(data, forType: .html)
+                }
+            }
         case .image:
-            if let url = item.imageURL, let image = NSImage(contentsOf: url) {
+            if let url = url(forClip: item.imageFile), let image = NSImage(contentsOf: url) {
                 pasteboard.writeObjects([image])
             }
         case .file:
             pasteboard.writeObjects(item.fileURLs as [NSURL])
         }
         pasteboard.setData(Data(), forType: Self.ownType)
-        lastChangeCount = pasteboard.changeCount
+        if pasteboard == .general { lastChangeCount = pasteboard.changeCount }
         bump(item.id)
     }
 
-    func toggleFavorite(_ item: ClipboardItem) {
+    func togglePin(_ item: ClipboardItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].favorite.toggle()
         save()
+    }
+
+    /// Stops recording copies from the item's app.
+    func excludeApp(of item: ClipboardItem) {
+        guard let bundleID = item.sourceBundleID, !settings.clipboardExcludedApps.contains(bundleID) else { return }
+        settings.clipboardExcludedApps.append(bundleID)
+        HUDCenter.shared.message("Copies from \(item.sourceApp ?? "that app") won't be kept", symbol: "hand.raised.fill")
     }
 
     func delete(_ item: ClipboardItem) {
@@ -199,14 +267,14 @@ final class ClipboardStore: ObservableObject {
 
     func image(for item: ClipboardItem) -> NSImage? {
         if let cached = imageCache[item.id] { return cached }
-        guard let url = item.imageURL, let image = NSImage(contentsOf: url) else { return nil }
+        guard let url = url(forClip: item.imageFile), let image = NSImage(contentsOf: url) else { return nil }
         imageCache[item.id] = image
         return image
     }
 
     /// Runs text recognition on an image item and adds the result as a new text item.
     func extractText(from item: ClipboardItem) {
-        guard let url = item.imageURL else { return }
+        guard let url = url(forClip: item.imageFile) else { return }
         HUDCenter.shared.message("Reading text…", symbol: "text.viewfinder", duration: 5)
         Task { @MainActor in
             let text = await Task.detached(priority: .userInitiated) { FileActions.extractText(from: url) }.value
@@ -222,22 +290,23 @@ final class ClipboardStore: ObservableObject {
         }
     }
 
-    private func deleteFiles(of item: ClipboardItem) {
-        if let url = item.imageURL { try? FileManager.default.removeItem(at: url) }
-        imageCache[item.id] = nil
+    private func deleteFiles(of item: ClipboardItem, keepImage: Bool = false) {
+        let names = (keepImage ? [] : [item.imageFile]) + [item.rtfFile, item.htmlFile]
+        for case let url? in names.map(url(forClip:)) { try? FileManager.default.removeItem(at: url) }
+        if !keepImage { imageCache[item.id] = nil }
     }
 
     // MARK: Persistence
 
     private func load() {
-        guard let data = try? Data(contentsOf: Paths.clipboardFile),
+        guard let data = try? Data(contentsOf: historyFile),
               let decoded = try? JSONDecoder().decode([ClipboardItem].self, from: data) else { return }
         items = decoded
     }
 
     private func save() {
         if let data = try? JSONEncoder().encode(items) {
-            try? data.write(to: Paths.clipboardFile, options: .atomic)
+            try? data.write(to: historyFile, options: .atomic)
         }
     }
 }

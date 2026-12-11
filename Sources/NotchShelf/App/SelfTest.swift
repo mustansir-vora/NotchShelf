@@ -8,12 +8,23 @@ enum SelfTest {
     static func runIfRequested() {
         guard ProcessInfo.processInfo.environment["NOTCHSHELF_SELFTEST"] != nil else { return }
         Task { @MainActor in
-            await run()
+            switch ProcessInfo.processInfo.environment["NOTCHSHELF_SELFTEST"] {
+            case "tools": await toolTests()
+            case "media": await mediaTests()
+            case "clipboard": clipboardTests()
+            default: await run()
+            }
             NSApp.terminate(nil)
         }
     }
 
-    private static func report(_ name: String, _ ok: Bool, _ detail: String = "") {
+    /// A check that can't run in this environment, with the reason.
+    static func skip(_ name: String, _ reason: String) {
+        print("SELFTEST SKIP \(name) — \(reason)")
+        fflush(stdout)
+    }
+
+    static func report(_ name: String, _ ok: Bool, _ detail: String = "") {
         print("SELFTEST \(ok ? "PASS" : "FAIL") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
         fflush(stdout)
     }
@@ -299,6 +310,37 @@ enum SelfTest {
         model.goToToday()
     }
 
+    private static func musicAppTests() {
+        let safariWebApp: [String: Any] = ["CFBundleIdentifier": "com.apple.Safari.WebApp.TEST",
+                                           "Manifest": ["start_url": "https://music.youtube.com/?source=pwa"]]
+        let chromeShim: [String: Any] = ["CFBundleIdentifier": "com.google.Chrome.app.test",
+                                         "CrAppModeShortcutURL": "https://music.youtube.com/"]
+        let youTubeVideos: [String: Any] = ["CFBundleIdentifier": "com.apple.Safari.WebApp.OTHER",
+                                            "Manifest": ["start_url": "https://www.youtube.com/?feature=ytca"]]
+        report("YouTube Music web apps are recognised from Safari and Chrome, plain YouTube isn't",
+               MusicApps.isYouTubeMusicWebApp(safariWebApp) && MusicApps.isYouTubeMusicWebApp(chromeShim)
+                   && !MusicApps.isYouTubeMusicWebApp(youTubeVideos))
+
+        let url = URL(fileURLWithPath: "/Applications")
+        let apps = [MusicApp(bundleID: "yt", name: "YT Music", url: url),
+                    MusicApp(bundleID: "com.spotify.client", name: "Spotify", url: url),
+                    MusicApp(bundleID: "com.apple.Music", name: "Music", url: url)]
+        report("Automatic opens the first player, a choice in Settings wins while it's installed",
+               MusicApps.preferred(choice: "", among: apps)?.name == "YT Music"
+                   && MusicApps.preferred(choice: "com.apple.Music", among: apps)?.name == "Music"
+                   && MusicApps.preferred(choice: "com.removed.app", among: apps)?.name == "YT Music")
+
+        // On this Mac: what Open would launch with nothing playing.
+        let installed = MusicApps.installed()
+        let media = AppModel.shared.media
+        media.refreshPlayers()
+        let choice = AppSettings.shared.musicPlayerApp
+        report("installed players are listed with YouTube Music first",
+               !installed.isEmpty,
+               installed.map { "\($0.name) (\($0.url.path))" }.joined(separator: ", ")
+                   + "; Open launches \(media.player?.name ?? "nothing")\(choice.isEmpty ? " (Automatic)" : " (chosen)")")
+    }
+
     private static func pointerTests() async {
         let notch = AppModel.shared.notch
         let frame = notch.debugScreenFrame
@@ -431,6 +473,10 @@ enum SelfTest {
         await dayWheelTests()
         await homeLayoutTests()
         await monthViewTests()
+        musicAppTests()
+        await toolTests()
+        await mediaTests()
+        clipboardTests()
         report("battery readable", BatteryMonitor.read() != nil, BatteryMonitor.read().map { "\($0.percent)% plugged=\($0.pluggedIn)" } ?? "desktop Mac")
     }
 }

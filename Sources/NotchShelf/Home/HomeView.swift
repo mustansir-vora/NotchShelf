@@ -199,21 +199,13 @@ struct HomeMediaCard: View {
                         Text(media.available ? "Nothing playing" : "Now Playing unavailable")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(.white)
-                        Text(media.available ? "Play something in Music, Spotify or your browser."
+                        Text(media.available ? "Play something in \(media.player?.name ?? "Music"), or in your browser."
                                              : "macOS didn't let the media helper start.")
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.5))
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
-                        Button { media.openPlayerApp() } label: {
-                            Label("Open Music", systemImage: "play.circle.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Capsule().fill(Color.white.opacity(0.12)))
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.white)
+                        OpenPlayerButton(media: media)
                     }
                     Spacer(minLength: 0)
                 }
@@ -293,16 +285,37 @@ struct HomeMediaCard: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
-                Button { media.openPlayerApp() } label: {
-                    Label("Open Music", systemImage: "play.circle.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.white.opacity(0.12)))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.white)
+                OpenPlayerButton(media: media, compact: true)
             }
         }
+    }
+}
+
+/// "Open YT Music" (or whichever player is chosen in Settings), with that app's icon.
+private struct OpenPlayerButton: View {
+    @ObservedObject var media: MediaController
+    var compact = false
+    @ObservedObject private var settings = AppSettings.shared
+
+    var body: some View {
+        let app = media.player
+        Button { media.openPlayerApp() } label: {
+            HStack(spacing: 5) {
+                if let app {
+                    Image(nsImage: app.icon).resizable().frame(width: 15, height: 15)
+                } else {
+                    Image(systemName: "play.circle.fill")
+                }
+                Text("Open \(app?.name ?? "Music")")
+                    .lineLimit(1)
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .padding(.horizontal, compact ? 9 : 10)
+            .padding(.vertical, compact ? 4 : 5)
+            .background(Capsule().fill(Color.white.opacity(0.12)))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .help(app.map { "Open \($0.name)" } ?? "No music app found")
     }
 }

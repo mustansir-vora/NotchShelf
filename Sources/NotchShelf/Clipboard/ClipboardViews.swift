@@ -1,14 +1,17 @@
+import AppKit
 import SwiftUI
 
 /// Search + filter state shared by the notch tab and the hotkey window.
 @MainActor
 final class ClipboardBrowserState: ObservableObject {
     @Published var query = ""
-    @Published var favoritesOnly = false
+    @Published var pinnedOnly = false
     @Published var selectedID: UUID?
 
+    /// Matching items, pinned ones first, each group newest first.
     func filtered(_ items: [ClipboardItem]) -> [ClipboardItem] {
-        items.filter { (!favoritesOnly || $0.favorite) && $0.matches(query) }
+        let matching = items.filter { (!pinnedOnly || $0.pinned) && $0.matches(query) }
+        return matching.filter(\.pinned) + matching.filter { !$0.pinned }
     }
 }
 
@@ -38,15 +41,15 @@ struct ClipboardSearchBar: View {
             .frame(height: 26)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.08)))
 
-            Button { state.favoritesOnly.toggle() } label: {
-                Image(systemName: state.favoritesOnly ? "star.fill" : "star")
+            Button { state.pinnedOnly.toggle() } label: {
+                Image(systemName: state.pinnedOnly ? "pin.fill" : "pin")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(state.favoritesOnly ? Color.yellow : Color.white.opacity(0.55))
+                    .foregroundStyle(state.pinnedOnly ? Color.orange : Color.white.opacity(0.55))
                     .frame(width: 28, height: 26)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.08)))
             }
             .buttonStyle(.plain)
-            .help("Show favorites only")
+            .help("Show pinned items only")
         }
     }
 }
@@ -106,13 +109,14 @@ struct ClipboardRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
-            if hovering || item.favorite {
-                Button { store.toggleFavorite(item) } label: {
-                    Image(systemName: item.favorite ? "star.fill" : "star")
-                        .foregroundStyle(item.favorite ? Color.yellow : Color.white.opacity(0.5))
+            if hovering || item.pinned {
+                Button { store.togglePin(item) } label: {
+                    Image(systemName: item.pinned ? "pin.fill" : "pin")
+                        .foregroundStyle(item.pinned ? Color.orange : Color.white.opacity(0.5))
+                        .rotationEffect(.degrees(item.pinned ? 0 : 45))
                 }
                 .buttonStyle(.plain)
-                .help(item.favorite ? "Unfavorite" : "Favorite")
+                .help(item.pinned ? "Unpin" : "Pin to the top")
             }
             if hovering {
                 if item.kind == .image {
@@ -140,15 +144,29 @@ struct ClipboardRow: View {
         .onHover { hovering = $0 }
         .contextMenu {
             Button("Copy") { store.copy(item) }
-            Button(item.favorite ? "Remove from Favorites" : "Add to Favorites") { store.toggleFavorite(item) }
+            if item.isRich { Button("Copy as Plain Text") { store.copy(item, plain: true) } }
+            if let color = item.color {
+                Button("Copy as \(color.hexString)") { Self.copyString(color.hexString) }
+                Button("Copy as \(color.rgbString)") { Self.copyString(color.rgbString) }
+            }
+            Button(item.pinned ? "Unpin" : "Pin to the Top") { store.togglePin(item) }
             if item.kind == .image { Button("Copy Text from Image") { store.extractText(from: item) } }
             if item.kind == .file { Button("Add to Shelf") { AppModel.shared.shelf.add(item.fileURLs) } }
             if item.kind == .link, let text = item.text, let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 Button("Open Link") { NSWorkspace.shared.open(url) }
             }
+            if let app = item.sourceApp, item.sourceBundleID != nil {
+                Button("Don't Keep Copies from \(app)") { store.excludeApp(of: item) }
+            }
             Divider()
             Button("Delete", role: .destructive) { store.delete(item) }
         }
+    }
+
+    /// Puts text on the clipboard; the history picks it up like any other copy.
+    static func copyString(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     @ViewBuilder
@@ -169,7 +187,13 @@ struct ClipboardRow: View {
         case .link:
             symbol("link")
         case .text:
-            symbol("text.alignleft")
+            if let color = item.color {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(color.swiftUI)
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.white.opacity(0.25)))
+            } else {
+                symbol(item.isRich ? "textformat" : "text.alignleft")
+            }
         }
     }
 
@@ -183,9 +207,13 @@ struct ClipboardRow: View {
     }
 
     private var meta: String {
-        let time = RelativeDateTimeFormatter().localizedString(for: item.date, relativeTo: Date())
-        if let app = item.sourceApp { return "\(app) · \(time)" }
-        return time
+        let age = Date().timeIntervalSince(item.date)
+        let time = age < 10 ? "Just now" : RelativeDateTimeFormatter().localizedString(for: item.date, relativeTo: Date())
+        var parts: [String] = []
+        if item.isRich { parts.append("Formatted") }
+        if let app = item.sourceApp { parts.append(app) }
+        parts.append(time)
+        return parts.joined(separator: " · ")
     }
 }
 
