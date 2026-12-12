@@ -14,7 +14,25 @@ enum Paths {
     /// Images captured by the clipboard manager.
     static var clips: URL { ensure(support.appendingPathComponent("Clips", isDirectory: true)) }
 
+    /// Screenshots and screen recordings: ~/Pictures/NotchShelf, where they're easy to find.
+    static var captures: URL {
+        let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0]
+        return ensure(pictures.appendingPathComponent(appName, isDirectory: true))
+    }
+
     static var shelfFile: URL { support.appendingPathComponent("shelf.json") }
+
+    /// A copy of the app started to run self-tests or render snapshots. It often runs next to
+    /// the copy in use, so it keeps its shelf and clipboard history to itself: both copies saving
+    /// the same files would let the test copy write over changes made in the real one.
+    static let isTestRun: Bool = {
+        let environment = ProcessInfo.processInfo.environment
+        return environment["NOTCHSHELF_SELFTEST"] != nil || environment["NOTCHSHELF_SNAPSHOT_DIR"] != nil
+    }()
+
+    /// Where a test run keeps its clipboard history; removed when the tests end.
+    static let testRunFolder = FileManager.default.temporaryDirectory
+        .appendingPathComponent("NotchShelfTestRun-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
     static var clipboardFile: URL { support.appendingPathComponent("clipboard.json") }
 
     @discardableResult

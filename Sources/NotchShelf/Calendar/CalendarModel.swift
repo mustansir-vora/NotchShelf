@@ -91,13 +91,14 @@ final class CalendarModel: ObservableObject {
     /// Whether the last change of day went forward in time (the month view slides that way).
     private(set) var movedForward = true
 
-    /// Selects a day; every change of day gives a haptic tick.
-    func select(_ day: Date) {
+    /// Selects a day. Swiping through days gives a haptic tick for each, like a wheel's notches;
+    /// a click (`tick: false`) doesn't, since it's a haptic already.
+    func select(_ day: Date, tick: Bool = true) {
         let day = calendar.startOfDay(for: day)
         guard day != selectedDay else { return }
         movedForward = day > selectedDay
         selectedDay = day
-        Haptics.play(.alignment)
+        if tick { Haptics.play(.alignment) }
         loadWindowIfNeeded()
         updateDayEvents()
     }

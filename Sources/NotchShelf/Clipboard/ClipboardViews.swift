@@ -18,6 +18,8 @@ final class ClipboardBrowserState: ObservableObject {
 struct ClipboardSearchBar: View {
     @ObservedObject var state: ClipboardBrowserState
     var focused: FocusState<Bool>.Binding
+    /// Return in the search field (the notch's Clipboard tab picks the top match).
+    var onSubmit: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 6) {
@@ -30,6 +32,7 @@ struct ClipboardSearchBar: View {
                     .font(.system(size: 12))
                     .foregroundStyle(.white)
                     .focused(focused)
+                    .onSubmit { onSubmit?() }
                 if !state.query.isEmpty {
                     Button { state.query = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.4))
@@ -149,6 +152,19 @@ struct ClipboardRow: View {
                 Button("Copy as \(color.hexString)") { Self.copyString(color.hexString) }
                 Button("Copy as \(color.rgbString)") { Self.copyString(color.rgbString) }
             }
+            if item.kind == .text, let text = item.text {
+                Menu("Transform") {
+                    ForEach(TextTransform.Group.allCases, id: \.self) { group in
+                        Menu(group.rawValue) {
+                            ForEach(TextTransform.all.filter { $0.group == group }) { transform in
+                                Button(transform.title) { Self.transform(text, with: transform) }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Open in Data Workspace") { DataWorkspace.shared.show(text: text) }
+                }
+            }
             Button(item.pinned ? "Unpin" : "Pin to the Top") { store.togglePin(item) }
             if item.kind == .image { Button("Copy Text from Image") { store.extractText(from: item) } }
             if item.kind == .file { Button("Add to Shelf") { AppModel.shared.shelf.add(item.fileURLs) } }
@@ -160,6 +176,17 @@ struct ClipboardRow: View {
             }
             Divider()
             Button("Delete", role: .destructive) { store.delete(item) }
+        }
+    }
+
+    /// Runs a text tool on a clip and copies the result, which becomes a new clip.
+    static func transform(_ text: String, with transform: TextTransform) {
+        do {
+            let result = try transform.apply(text)
+            copyString(result)
+            HUDCenter.shared.message("\(transform.title): copied", symbol: "wand.and.stars")
+        } catch {
+            HUDCenter.shared.message(error.localizedDescription, symbol: "exclamationmark.triangle.fill", duration: 3)
         }
     }
 
@@ -225,7 +252,13 @@ struct ClipboardTabView: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            ClipboardSearchBar(state: state, focused: $searchFocused)
+            ClipboardSearchBar(state: state, focused: $searchFocused) {
+                // Return picks the highlighted item, or the top one.
+                let items = state.filtered(store.items)
+                if let item = items.first(where: { $0.id == state.selectedID }) ?? items.first {
+                    AppModel.shared.pickClipboardItem(item)
+                }
+            }
             ClipboardList(store: store, state: state) { item in
                 AppModel.shared.pickClipboardItem(item)
             }

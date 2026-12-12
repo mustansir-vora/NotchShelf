@@ -73,7 +73,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
         } onClose: { [weak self] in
             self?.hide()
         }
-        let hosting = NSHostingView(rootView: view)
+        let hosting = NSHostingView(rootView: view.notchAccent())
         hosting.sizingOptions = []
         panel.contentView = hosting
         return panel

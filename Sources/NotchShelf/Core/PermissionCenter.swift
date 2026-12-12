@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Contacts
 import CoreGraphics
 import EventKit
 import Speech
@@ -16,7 +17,7 @@ enum PermissionStatus: Equatable {
 /// A macOS privacy permission some part of NotchShelf needs. Each one can report its state,
 /// ask for it, and open the right pane of System Settings.
 enum PermissionKind: String, CaseIterable, Identifiable {
-    case accessibility, calendars, screenRecording, microphone, speechRecognition, fullDiskAccess
+    case accessibility, calendars, screenRecording, microphone, speechRecognition, fullDiskAccess, contacts
 
     var id: String { rawValue }
 
@@ -28,6 +29,7 @@ enum PermissionKind: String, CaseIterable, Identifiable {
         case .microphone: return "Microphone"
         case .speechRecognition: return "Speech Recognition"
         case .fullDiskAccess: return "Full Disk Access"
+        case .contacts: return "Contacts"
         }
     }
 
@@ -39,6 +41,7 @@ enum PermissionKind: String, CaseIterable, Identifiable {
         case .microphone: return "mic.fill"
         case .speechRecognition: return "waveform"
         case .fullDiskAccess: return "externaldrive.fill"
+        case .contacts: return "person.crop.circle"
         }
     }
 
@@ -77,6 +80,13 @@ enum PermissionKind: String, CaseIterable, Identifiable {
             guard handle >= 0 else { return .denied }
             close(handle)
             return .granted
+        case .contacts:
+            switch CNContactStore.authorizationStatus(for: .contacts) {
+            case .authorized: return .granted
+            case .notDetermined: return .notAsked
+            case .denied, .restricted: return .denied
+            @unknown default: return .granted
+            }
         }
     }
 
@@ -104,6 +114,12 @@ enum PermissionKind: String, CaseIterable, Identifiable {
             }
         case .fullDiskAccess:
             openSettings()
+        case .contacts:
+            if CNContactStore.authorizationStatus(for: .contacts) == .notDetermined {
+                CNContactStore().requestAccess(for: .contacts) { _, _ in }
+            } else {
+                openSettings()
+            }
         }
     }
 
@@ -116,6 +132,7 @@ enum PermissionKind: String, CaseIterable, Identifiable {
         case .microphone: anchor = "Privacy_Microphone"
         case .speechRecognition: anchor = "Privacy_SpeechRecognition"
         case .fullDiskAccess: anchor = "Privacy_AllFiles"
+        case .contacts: anchor = "Privacy_Contacts"
         }
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
             NSWorkspace.shared.open(url)

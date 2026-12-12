@@ -151,7 +151,8 @@ extension SelfTest {
         center.register(.init(id: id, title: "Self-test", defaultShortcut: Shortcut(keyCode: kVK_F19, modifiers: hyper, display: "⌃⌥⇧⌘F19"),
                               isActive: { true }, handler: { fired += 1 }))
         let liveByDefault = center.isLive(id)
-        let clash = center.owner(of: .clipboardDefault, except: id)?.id
+        // Use the clipboard's shortcut as it is now: the person may have changed it.
+        let clash = center.shortcut(for: "clipboard.panel").flatMap { center.owner(of: $0, except: id)?.id }
         center.setShortcut(Shortcut(keyCode: kVK_F18, modifiers: hyper, display: "⌃⌥⇧⌘F18"), for: id)
         let changed = center.shortcut(for: id)?.keyCode == kVK_F18 && center.isLive(id)
 
@@ -159,7 +160,9 @@ extension SelfTest {
         // then change it to a letter and press that. Posting key events needs Accessibility,
         // which only the copy in /Applications has, launched with `open`.
         var presses: [Int]?
-        if CGPreflightPostEventAccess() {
+        if !realInputAllowed {
+            skip("pressing a shortcut runs its action once", realInputReason)
+        } else if CGPreflightPostEventAccess() {
             func press(_ code: Int, _ flags: CGEventFlags) async -> Int {
                 let before = fired
                 let source = CGEventSource(stateID: .hidSystemState)
@@ -191,7 +194,7 @@ extension SelfTest {
         if let presses {
             report("pressing a shortcut runs its action once, after a change too", presses == [1, 1],
                    "⌃⌥⇧⌘F18 ran \(presses[0])×, ⌃⌥⇧⌘J ran \(presses[1])×")
-        } else {
+        } else if realInputAllowed {
             skip("pressing a shortcut runs its action", "this copy can't post key events (run the installed app with open)")
         }
         let clipboardOn = AppSettings.shared.clipboardEnabled && AppSettings.shared.clipboardHotkey

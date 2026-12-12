@@ -120,8 +120,16 @@ extension SelfTest {
     }
 
     /// Writes an H.264 video whose frames fade from dark to light, optionally with a tone.
-    private static func makeTestVideo(at url: URL, seconds: Int, fps: Int, withAudio: Bool) async -> Bool {
-        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return false }
+    static func makeTestVideo(at url: URL, seconds: Int, fps: Int, withAudio: Bool) async -> Bool {
+        let made = await writeTestVideo(at: url, seconds: seconds, fps: fps, withAudio: withAudio)
+        if let why = made { print("SELFTEST NOTE couldn't make \(url.lastPathComponent): \(why)") }
+        return made == nil
+    }
+
+    /// Nil when the video was written, or why it wasn't.
+    private static func writeTestVideo(at url: URL, seconds: Int, fps: Int, withAudio: Bool) async -> String? {
+        let writer: AVAssetWriter
+        do { writer = try AVAssetWriter(outputURL: url, fileType: .mov) } catch { return "no writer: \(error.localizedDescription)" }
         let width = 1280, height = 720
         let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
@@ -142,16 +150,10 @@ extension SelfTest {
             writer.add(input)
             audioInput = input
         }
-        guard writer.startWriting() else { return false }
+        guard writer.startWriting() else { return "didn't start: \(writer.error?.localizedDescription ?? "no reason")" }
         writer.startSession(atSourceTime: .zero)
 
-        /// Waits (up to 3 s) for an input to take more data.
-        func ready(_ input: AVAssetWriterInput) async -> Bool {
-            for _ in 0..<1500 where !input.isReadyForMoreMediaData { try? await Task.sleep(for: .milliseconds(2)) }
-            return input.isReadyForMoreMediaData
-        }
-
-        // A 440 Hz tone as 16-bit mono PCM.
+        // A 440 Hz tone as 16-bit mono PCM, one second per sample buffer.
         var format: CMAudioFormatDescription?
         if audioInput != nil {
             var description = AudioStreamBasicDescription(
@@ -162,49 +164,95 @@ extension SelfTest {
             CMAudioFormatDescriptionCreate(allocator: nil, asbd: &description, layoutSize: 0, layout: nil,
                                            magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &format)
         }
-
-        // One second at a time: its sound, then its frames, so the writer can interleave them.
-        for second in 0..<seconds {
-            if let audioInput, let format {
-                let count = Int(sampleRate)
-                var samples = [Int16](repeating: 0, count: count)
-                for index in 0..<count {
-                    samples[index] = Int16(8000 * sin(2 * Double.pi * 440 * Double(index) / sampleRate))
-                }
-                let bytes = count * 2
-                var blockBuffer: CMBlockBuffer?
-                CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: bytes, blockAllocator: nil,
-                                                   customBlockSource: nil, offsetToData: 0, dataLength: bytes, flags: 0,
-                                                   blockBufferOut: &blockBuffer)
-                guard let blockBuffer else { return false }
-                samples.withUnsafeBytes { raw in
-                    _ = CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuffer,
-                                                      offsetIntoDestination: 0, dataLength: bytes)
-                }
-                var sample: CMSampleBuffer?
-                CMAudioSampleBufferCreateReadyWithPacketDescriptions(
-                    allocator: nil, dataBuffer: blockBuffer, formatDescription: format, sampleCount: count,
-                    presentationTimeStamp: CMTime(value: CMTimeValue(second * count), timescale: CMTimeScale(sampleRate)),
-                    packetDescriptions: nil, sampleBufferOut: &sample)
-                guard let sample, await ready(audioInput) else { return false }
-                audioInput.append(sample)
+        let count = Int(sampleRate)
+        var tone = [Int16](repeating: 0, count: count)
+        for index in 0..<count { tone[index] = Int16(8000 * sin(2 * Double.pi * 440 * Double(index) / sampleRate)) }
+        let toneData = tone.withUnsafeBytes { Data($0) }
+        let audioFormat = format
+        func audioChunk(_ second: Int) -> CMSampleBuffer? {
+            guard let audioFormat else { return nil }
+            var blockBuffer: CMBlockBuffer?
+            CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: toneData.count, blockAllocator: nil,
+                                               customBlockSource: nil, offsetToData: 0, dataLength: toneData.count, flags: 0,
+                                               blockBufferOut: &blockBuffer)
+            guard let blockBuffer else { return nil }
+            toneData.withUnsafeBytes { raw in
+                _ = CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: toneData.count)
             }
-            for frame in (second * fps)..<((second + 1) * fps) {
-                guard await ready(video), let pool = adaptor.pixelBufferPool else { return false }
-                var buffer: CVPixelBuffer?
-                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
-                guard let buffer else { return false }
-                CVPixelBufferLockBaseAddress(buffer, [])
-                if let base = CVPixelBufferGetBaseAddress(buffer) {
-                    memset(base, Int32(30 + frame * 3), CVPixelBufferGetBytesPerRow(buffer) * height)
-                }
-                CVPixelBufferUnlockBaseAddress(buffer, [])
-                adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps)))
-            }
+            var sample: CMSampleBuffer?
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: nil, dataBuffer: blockBuffer, formatDescription: audioFormat, sampleCount: count,
+                presentationTimeStamp: CMTime(value: CMTimeValue(second * count), timescale: CMTimeScale(sampleRate)),
+                packetDescriptions: nil, sampleBufferOut: &sample)
+            return sample
         }
-        video.markAsFinished()
-        audioInput?.markAsFinished()
+
+        // The writer asks each track for data when it can take it. Feeding them in turn instead
+        // can deadlock: at the end of a chunk of sound the writer may wait for more sound before
+        // it takes more video, while the feeder waits on the video.
+        final class Progress: @unchecked Sendable {
+            let lock = NSLock()
+            var frame = 0, second = 0, problem: String?, finished = false
+        }
+        let state = Progress()
+        let totalFrames = seconds * fps
+        let videoQueue = DispatchQueue(label: "selftest.video"), audioQueue = DispatchQueue(label: "selftest.audio")
+        let done: Bool = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let group = DispatchGroup()
+            func finish(_ ok: Bool) {
+                state.lock.lock(); defer { state.lock.unlock() }
+                guard !state.finished else { return }
+                state.finished = true
+                continuation.resume(returning: ok)
+            }
+            group.enter()
+            var videoLeft = false
+            video.requestMediaDataWhenReady(on: videoQueue) {
+                while video.isReadyForMoreMediaData && state.frame < totalFrames {
+                    guard let pool = adaptor.pixelBufferPool else { state.problem = "no pixel buffer pool"; state.frame = totalFrames; break }
+                    var buffer: CVPixelBuffer?
+                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+                    guard let buffer else { state.problem = "no pixel buffer"; state.frame = totalFrames; break }
+                    CVPixelBufferLockBaseAddress(buffer, [])
+                    if let base = CVPixelBufferGetBaseAddress(buffer) {
+                        memset(base, Int32(30 + state.frame * 3), CVPixelBufferGetBytesPerRow(buffer) * height)
+                    }
+                    CVPixelBufferUnlockBaseAddress(buffer, [])
+                    adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(state.frame), timescale: CMTimeScale(fps)))
+                    state.frame += 1
+                }
+                if state.frame >= totalFrames && !videoLeft {
+                    videoLeft = true
+                    video.markAsFinished()
+                    group.leave()
+                }
+            }
+            if let audioInput {
+                group.enter()
+                var audioLeft = false
+                audioInput.requestMediaDataWhenReady(on: audioQueue) {
+                    while audioInput.isReadyForMoreMediaData && state.second < seconds {
+                        guard let sample = audioChunk(state.second) else { state.problem = "no audio sample"; state.second = seconds; break }
+                        audioInput.append(sample)
+                        state.second += 1
+                    }
+                    if state.second >= seconds && !audioLeft {
+                        audioLeft = true
+                        audioInput.markAsFinished()
+                        group.leave()
+                    }
+                }
+            }
+            group.notify(queue: .main) { finish(true) }
+            // A writer that fails stops asking for data: give up rather than wait forever.
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(30 + seconds * 2)) { finish(false) }
+        }
+        guard done else {
+            writer.cancelWriting()
+            return "timed out at frame \(state.frame) of \(totalFrames), second \(state.second) of sound (\(writer.status.rawValue), \(writer.error?.localizedDescription ?? "no error"))"
+        }
+        if let problem = state.problem { writer.cancelWriting(); return problem }
         await writer.finishWriting()
-        return writer.status == .completed
+        return writer.status == .completed ? nil : "didn't finish: \(writer.error?.localizedDescription ?? "status \(writer.status.rawValue)")"
     }
 }

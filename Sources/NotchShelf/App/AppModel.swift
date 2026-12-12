@@ -9,11 +9,11 @@ final class AppModel {
     static let shared = AppModel()
 
     let settings = AppSettings.shared
-    let shelf = ShelfStore(label: "Shelf", persistenceURL: Paths.shelfFile)
+    let shelf = ShelfStore(label: "Shelf", persistenceURL: Paths.isTestRun ? nil : Paths.shelfFile)
     let basketStore = ShelfStore(label: "Basket", persistenceURL: nil)
     let media = MediaController()
     let calendar = CalendarModel()
-    let clipboard = ClipboardStore()
+    let clipboard = ClipboardStore(folder: Paths.isTestRun ? Paths.testRunFolder : nil)
     let dragMonitor = DragMonitor()
     let notch = NotchController()
     private(set) lazy var basket = BasketController(store: basketStore)
@@ -174,19 +174,37 @@ final class AppModel {
 
     // MARK: Clipboard
 
+    /// Copies a clipboard item, and pastes it too when the cursor is in a field or document
+    /// that takes a paste.
     func pickClipboardItem(_ item: ClipboardItem, plain: Bool = false) {
-        Haptics.play(.generic)
         clipboard.copy(item, plain: plain)
-        if settings.pasteOnSelect && Permissions.accessibilityGranted {
-            notch.collapse()
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(180))
-                Permissions.paste()
-            }
-        } else {
+        guard settings.pasteOnSelect else {
             HUDCenter.shared.message("Copied", symbol: "doc.on.clipboard.fill", duration: 1.2)
+            return
+        }
+        guard Permissions.accessibilityGranted else {
+            // Say once per launch why it only copied.
+            let hint = !accessibilityHintShown
+            accessibilityHintShown = true
+            HUDCenter.shared.message(hint ? "Copied. Allow Accessibility to paste it too" : "Copied",
+                                     symbol: "doc.on.clipboard.fill", duration: hint ? 2.5 : 1.2)
+            return
+        }
+        // The notch and the history window never take focus from the app in front, so it's the
+        // one to ask, and the one that gets the paste once they close.
+        let target = NSWorkspace.shared.frontmostApplication
+        guard PasteTarget.canPaste(in: target) else {
+            HUDCenter.shared.message("Copied", symbol: "doc.on.clipboard.fill", duration: 1.2)
+            return
+        }
+        notch.collapse()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard NSWorkspace.shared.frontmostApplication == target else { return }
+            Permissions.paste()
         }
     }
+    private var accessibilityHintShown = false
 
     // MARK: Windows
 

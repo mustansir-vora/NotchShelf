@@ -10,24 +10,14 @@ struct ToolsTabView: View {
     @ObservedObject private var settings = AppSettings.shared
 
     var body: some View {
-        let tools = center.enabledTools
+        // Only the small tools share this tab; the larger ones have a tab each.
+        let tools = center.enabledTools.filter { NotchTab.bundledToolIDs.contains($0.id) }
         if tools.isEmpty {
             EmptyStateView(symbol: "square.grid.2x2", title: "No tools switched on",
                            subtitle: "Choose tools in Settings › Tools")
         } else {
-            GeometryReader { geo in
-                let spacing: CGFloat = 12
-                let shown = CGFloat(min(tools.count, 3))
-                let width = max(200, (geo.size.width - spacing * (shown - 1)) / shown)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: spacing) {
-                        ForEach(tools) { tool in
-                            ToolTile(tool: tool)
-                                .frame(width: width, height: geo.size.height)
-                        }
-                    }
-                }
-                .scrollDisabled(tools.count <= 3)
+            HStack(spacing: 12) {
+                ForEach(tools) { tool in ToolTile(tool: tool) }
             }
         }
     }
@@ -134,7 +124,7 @@ struct ToolsSettings: View {
     var body: some View {
         Form {
             Section {
-                Text("Tools appear in the notch's Tools tab, and some show their status beside the camera. Each one runs only while it's switched on.")
+                Text("The focus timer, stats and coding agents share the notch's Tools tab; the others get a tab of their own, right of the camera. Each tool runs only while it's switched on.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

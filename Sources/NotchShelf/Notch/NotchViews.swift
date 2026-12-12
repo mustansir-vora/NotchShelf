@@ -66,23 +66,27 @@ struct ExpandedNotchView: View {
 
     private var header: some View {
         HStack(spacing: 6) {
-            HStack(spacing: 2) {
-                ForEach(availableTabs) { tab in
-                    TabButton(tab: tab, selected: vm.visibleTab == tab) {
-                        if vm.tab != tab { Haptics.play(.alignment) }
-                        vm.tab = tab
-                    }
-                }
-            }
+            tabButtons(NotchTab.leftTabs)
             Spacer(minLength: vm.hasNotch ? vm.notchSize.width + 16 : 16)
+            // Each larger tool has its own tab, right of the camera.
+            let toolTabs = NotchTab.toolTabs.filter { settings.isEnabled($0) }
+            if !toolTabs.isEmpty {
+                tabButtons(toolTabs)
+                Rectangle().fill(Color.white.opacity(0.15)).frame(width: 1, height: 14).padding(.horizontal, 2)
+            }
             HeaderActions(vm: vm, model: model)
         }
         .padding(.horizontal, vm.earRadius + 12)
         .frame(height: vm.headerHeight)
     }
 
-    private var availableTabs: [NotchTab] {
-        NotchTab.allCases.filter { settings.isEnabled($0) }
+    private func tabButtons(_ tabs: [NotchTab]) -> some View {
+        HStack(spacing: 2) {
+            ForEach(tabs.filter { settings.isEnabled($0) }) { tab in
+                // No haptic here: on a Force Touch trackpad the click is one already.
+                TabButton(tab: tab, selected: vm.visibleTab == tab) { vm.tab = tab }
+            }
+        }
     }
 
     @ViewBuilder
@@ -92,6 +96,12 @@ struct ExpandedNotchView: View {
         case .shelf: ShelfTabView(vm: vm, store: model.shelf)
         case .clipboard: ClipboardTabView(store: model.clipboard)
         case .tools: ToolsTabView(center: ToolCenter.shared)
+        case .capture: CaptureTabView(tool: ToolCenter.shared.capture)
+        case .windows: WindowsTabView(tool: ToolCenter.shared.snap)
+        case .dictation: DictationTabView(tool: ToolCenter.shared.dictation)
+        case .meeting: MeetingTabView(tool: ToolCenter.shared.meeting)
+        case .convert: ConvertTabView(tool: ToolCenter.shared.convert, vm: vm)
+        case .messages: MessagesTabView(tool: ToolCenter.shared.messages)
         }
     }
 }

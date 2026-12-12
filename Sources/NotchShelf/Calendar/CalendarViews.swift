@@ -147,11 +147,10 @@ struct CalendarCard: View {
         .help(help)
     }
 
-    /// Shows or hides the month grid, with a tick and the swap animation. The choice is kept.
+    /// Shows or hides the month grid, with the swap animation. The choice is kept.
     static func setMonthView(_ on: Bool) {
         let settings = AppSettings.shared
         guard settings.calendarMonthView != on else { return }
-        Haptics.play(.alignment)
         withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
             settings.calendarMonthView = on
         }
@@ -276,7 +275,7 @@ struct MonthGrid: View {
         if Calendar.current.isDate(day, inSameDayAs: calendar.selectedDay) {
             CalendarCard.setMonthView(false)
         } else {
-            calendar.select(day)
+            calendar.select(day, tick: false)
         }
     }
 }
@@ -414,7 +413,7 @@ private struct DayWheel: View {
                                                 stepAngle: geometry.stepAngle))
                             .onTapGesture {
                                 driver.pauseForClick()
-                                calendar.select(day)
+                                calendar.select(day, tick: false)
                             }
                     }
                 }

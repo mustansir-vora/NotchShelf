@@ -102,7 +102,7 @@ final class BasketController {
         let container = DropContainerView(rootView: BasketView(store: store, vm: vm) { [weak self] in
             self?.store.clear()
             self?.hide()
-        })
+        }.notchAccent())
         container.dragOperation = { [weak self] info, _ in
             guard let self else { return [] }
             if let source = info.draggingSource as? FileDragSourceView, source.store === self.store { return [] }
