@@ -41,7 +41,9 @@
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>NotchShelf turns your speech into text for dictation, on your Mac where possible.</string>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>NotchShelf controls music apps and meeting apps when you use their buttons in the notch.</string>
+	<string>NotchShelf controls music and meeting apps when you use their buttons in the notch, sends the replies you write to Messages, and uses Pages, Keynote and Numbers to convert files.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>NotchShelf shows the names of the people who message you, instead of their phone numbers or email addresses.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Built from source for personal use.</string>
 </dict>

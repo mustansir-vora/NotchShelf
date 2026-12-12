@@ -30,7 +30,6 @@ enum ShelfMenu {
         menu.autoenablesItems = false
 
         let allImages = !urls.isEmpty && urls.allSatisfy(FileActions.isImage)
-        let allVideos = !urls.isEmpty && urls.allSatisfy(FileActions.isVideo)
         let allPDFOrImages = !urls.isEmpty && urls.allSatisfy { FileActions.isImage($0) || FileActions.isPDF($0) }
         let isShelf = store === AppModel.shared.shelf
 
@@ -43,26 +42,20 @@ enum ShelfMenu {
         menu.addItem(ClosureMenuItem(count == 1 ? "Copy Path" : "Copy Paths", symbol: "link") { FileActions.copyPaths(urls) })
         menu.addItem(ClosureMenuItem("Share…", symbol: "square.and.arrow.up") { FileActions.share(urls, from: anchor) })
         menu.addItem(ClosureMenuItem("AirDrop", symbol: "airplayaudio") { FileActions.airDrop(urls) })
+        if !urls.isEmpty { menu.addItem(shareLinkItem(urls)) }
         menu.addItem(.separator())
 
-        // Conversions and tools
+        // Conversions and tools, from the conversion registry.
+        let available = ConvertRegistry.available(for: urls)
+        let formats = available.filter { $0.kind == .format }
+        let tools = available.filter { $0.kind == .tool && !["archive.zip", "archive.extract"].contains($0.id) }
+        if !formats.isEmpty {
+            menu.addItem(submenuItem("Convert to", symbol: "arrow.triangle.2.circlepath", conversions: formats, urls: urls, store: store))
+        }
+        if !tools.isEmpty {
+            menu.addItem(submenuItem("Tools", symbol: "wrench.and.screwdriver", conversions: tools, urls: urls, store: store))
+        }
         if allImages {
-            let convert = NSMenuItem(title: "Convert Image", action: nil, keyEquivalent: "")
-            convert.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)
-            let submenu = NSMenu()
-            for (title, type) in [("PNG", UTType.png), ("JPEG", .jpeg), ("HEIC", .heic), ("TIFF", .tiff),
-                                  ("BMP", .bmp), ("GIF", .gif)] {
-                submenu.addItem(ClosureMenuItem(title) {
-                    let results = urls.compactMap { FileActions.convertImage($0, to: type) }
-                    finish(results, store: store, message: "Converted to \(title)")
-                })
-            }
-            convert.submenu = submenu
-            menu.addItem(convert)
-            menu.addItem(ClosureMenuItem("Compress Image", symbol: "arrow.down.right.and.arrow.up.left") {
-                let results = urls.compactMap { FileActions.compressImage($0) }
-                finish(results, store: store, message: "Compressed")
-            })
             menu.addItem(ClosureMenuItem("Remove Background", symbol: "person.crop.rectangle") {
                 Task { @MainActor in
                     HUDCenter.shared.message("Removing background…", symbol: "wand.and.stars", duration: 8)
@@ -74,77 +67,19 @@ enum ShelfMenu {
                 }
             })
         }
-        if allVideos {
-            let compress = NSMenuItem(title: "Compress Video", action: nil, keyEquivalent: "")
-            compress.image = NSImage(systemSymbolName: "film", accessibilityDescription: nil)
-            let sizes = NSMenu()
-            for preset in VideoPreset.allCases {
-                sizes.addItem(ClosureMenuItem(preset.title) {
-                    Task { @MainActor in
-                        HUDCenter.shared.message("Compressing video…", symbol: "film", duration: 1.5)
-                        var results: [URL] = []
-                        for url in urls {
-                            if let out = await MediaActions.compressVideo(url, preset: preset) { results.append(out) }
-                        }
-                        finish(results, store: store, message: "Video compressed")
-                    }
-                })
-            }
-            compress.submenu = sizes
-            menu.addItem(compress)
-            menu.addItem(ClosureMenuItem("Make GIF", symbol: "photo.stack") {
-                Task { @MainActor in
-                    HUDCenter.shared.message("Making GIF…", symbol: "photo.stack", duration: 1.5)
-                    var results: [URL] = []
-                    for url in urls {
-                        if let out = await MediaActions.makeGIF(from: url) { results.append(out) }
-                    }
-                    finish(results, store: store, message: "GIF created")
-                }
-            })
-            menu.addItem(ClosureMenuItem("Extract Audio", symbol: "waveform") {
-                Task { @MainActor in
-                    var results: [URL] = []
-                    var silent = 0
-                    for url in urls {
-                        if !(await MediaActions.hasAudio(url)) {
-                            silent += 1
-                        } else if let out = await MediaActions.extractAudio(url) {
-                            results.append(out)
-                        }
-                    }
-                    if results.isEmpty && silent > 0 {
-                        HUDCenter.shared.message(silent == 1 ? "This video has no sound" : "These videos have no sound",
-                                                 symbol: "speaker.slash.fill")
-                    } else {
-                        finish(results, store: store, message: "Audio saved")
-                    }
-                }
-            })
-        }
         if allPDFOrImages {
             menu.addItem(ClosureMenuItem("Copy Text (OCR)", symbol: "text.viewfinder") {
                 Task { @MainActor in await FileActions.copyText(from: urls) }
             })
-            if count > 1 {
-                menu.addItem(ClosureMenuItem("Combine into PDF", symbol: "doc.richtext") {
-                    finish([FileActions.mergeIntoPDF(urls)].compactMap { $0 }, store: store, message: "PDF created")
-                })
-            }
         }
-        menu.addItem(ClosureMenuItem("Compress to ZIP", symbol: "doc.zipper") {
-            Task { @MainActor in
-                HUDCenter.shared.message("Compressing…", symbol: "doc.zipper", duration: 10)
-                let result = await FileActions.zip(urls)
-                finish([result].compactMap { $0 }, store: store, message: "ZIP created")
-            }
-        })
-        if count == 1, let url = urls.first, FileActions.isZip(url) {
-            menu.addItem(ClosureMenuItem("Extract Archive", symbol: "archivebox") {
-                Task { @MainActor in
-                    let result = await FileActions.unzip(url)
-                    finish([result].compactMap { $0 }, store: store, message: "Extracted")
-                }
+        if let zip = ConvertRegistry.conversion(id: "archive.zip") {
+            menu.addItem(ClosureMenuItem("Compress to ZIP", symbol: "doc.zipper") {
+                ConvertQueue.shared.start(zip, files: urls, store: store)
+            })
+        }
+        if let extract = available.first(where: { $0.id == "archive.extract" }) {
+            menu.addItem(ClosureMenuItem("Extract", symbol: "archivebox") {
+                ConvertQueue.shared.start(extract, files: urls, store: store)
             })
         }
         menu.addItem(.separator())
@@ -188,6 +123,76 @@ enum ShelfMenu {
         })
         menu.addItem(ClosureMenuItem("Clear \(store.label)", symbol: "xmark.bin") { store.clear() })
         return menu
+    }
+
+    /// A submenu of conversions, grouped under headings when they span several groups. Ones
+    /// whose engine isn't installed stay listed with what they need.
+    static func submenuItem(_ title: String, symbol: String, conversions: [Conversion], urls: [URL], store: ShelfStore?) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        item.submenu = conversionMenu(conversions) { ConvertQueue.shared.start($0, files: urls, store: store) }
+        return item
+    }
+
+    /// Share Link ▸: an encrypted Litterbox link, or a link to your own R2 bucket.
+    static func shareLinkItem(_ urls: [URL]) -> NSMenuItem {
+        let item = NSMenuItem(title: "Share Link", action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: "link.badge.plus", accessibilityDescription: nil)
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        let links = ShareLinks.shared
+        submenu.addItem(.sectionHeader(title: "Encrypted, on Litterbox"))
+        for hours in [72, 24, 12, 1] {
+            let title = hours == 72 ? "3 Days" : hours == 24 ? "1 Day" : hours == 12 ? "12 Hours" : "1 Hour"
+            submenu.addItem(ClosureMenuItem(title, symbol: hours == 72 ? "lock.fill" : nil) { links.share(urls, host: .litterbox, hours: hours) })
+        }
+        submenu.addItem(.sectionHeader(title: "Your Cloudflare R2 bucket"))
+        if links.r2 != nil {
+            for days in [3, 7, 1] {
+                submenu.addItem(ClosureMenuItem("\(days) Day\(days == 1 ? "" : "s")", symbol: days == 3 ? "externaldrive.fill.badge.icloud" : nil) {
+                    links.share(urls, host: .r2, hours: days * 24)
+                })
+            }
+        } else {
+            submenu.addItem(ClosureMenuItem("Set Up R2…", symbol: "gearshape") {
+                AppModel.shared.notch.collapse()
+                AppModel.shared.showSettings()
+            })
+        }
+        if links.isBusy {
+            submenu.addItem(.separator())
+            submenu.addItem(ClosureMenuItem("Cancel Upload", symbol: "xmark.circle") { links.cancel() })
+        }
+        if urls.count > 1 { item.toolTip = "Several files are zipped into one link." }
+        item.submenu = submenu
+        return item
+    }
+
+    /// Conversions as a menu, grouped, with what each needs installed.
+    static func conversionMenu(_ conversions: [Conversion], checked: String? = nil, action: @escaping (Conversion) -> Void) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        let groups = ConvertGroup.allCases.filter { group in conversions.contains { $0.group == group } }
+        for group in groups {
+            if groups.count > 1 {
+                if submenu.numberOfItems > 0 { submenu.addItem(.separator()) }
+                submenu.addItem(NSMenuItem.sectionHeader(title: group.rawValue))
+            }
+            let inGroup = conversions.filter { $0.group == group }
+            // Ready ones first, then the ones that need something installed.
+            for conversion in inGroup.filter({ $0.engine != nil }) + inGroup.filter({ $0.engine == nil }) {
+                let entry = ClosureMenuItem(conversion.title, symbol: conversion.symbol) { action(conversion) }
+                if conversion.id == checked { entry.state = .on }
+                if let missing = conversion.missingEngine {
+                    entry.badge = NSMenuItemBadge(string: "needs \(missing.name)")
+                } else if conversion.engine != .builtIn, let engine = conversion.engine {
+                    entry.toolTip = "Uses \(engine.name)"
+                }
+                if let note = conversion.note { entry.toolTip = [entry.toolTip, note].compactMap { $0 }.joined(separator: ". ") }
+                submenu.addItem(entry)
+            }
+        }
+        return submenu
     }
 
     private static func finish(_ results: [URL], store: ShelfStore, message: String) {

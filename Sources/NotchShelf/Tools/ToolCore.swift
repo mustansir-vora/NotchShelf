@@ -5,7 +5,10 @@ import SwiftUI
 /// drags always come first.
 enum ActivityPriority {
     static let recording = 100
+    static let dictation = 95
     static let call = 90
+    /// New messages, or a notification banner to reply to.
+    static let message = 80
     /// A coding agent that just finished, shown for a few seconds.
     static let agentFinished = 75
     static let timer = 70
@@ -34,6 +37,9 @@ struct LiveActivity: Equatable {
     var trailing: Piece
     /// Width of each side. Leave nil for an icon-sized side; text such as "24:59" needs more.
     var sideWidth: CGFloat? = nil
+    /// Clicking the closed notch goes to the tool (to stop a recording, say) instead of
+    /// opening the notch.
+    var handlesClick = false
 }
 
 /// A module that can be switched on and off in Settings › Tools. A tool starts when it's
@@ -74,6 +80,8 @@ class NotchTool: ObservableObject, Identifiable {
     func settingsChanged() {}
     /// Called when the user switches the tool off (not when the app quits).
     func switchedOff() {}
+    /// The closed notch was clicked while it showed this tool's activity (`handlesClick`).
+    func liveActivityClicked() {}
     /// The tool's tile in the notch's Tools tab.
     func makePanel() -> AnyView { AnyView(EmptyView()) }
     /// Options shown under the tool's switch in Settings.
@@ -89,7 +97,14 @@ final class ToolCenter: ObservableObject {
     let focusTimer = FocusTimerTool()
     let stats = SystemStatsTool()
     let agents = AgentStatusTool()
-    private(set) lazy var tools: [NotchTool] = [focusTimer, stats, agents]
+    let capture = ScreenCaptureTool()
+    let snap = WindowSnapTool()
+    let dictation = DictationTool()
+    let lyrics = LyricsTool()
+    let meeting = MeetingTool()
+    let convert = ConvertTool()
+    let messages = MessagesTool()
+    private(set) lazy var tools: [NotchTool] = [capture, snap, dictation, meeting, convert, messages, lyrics, focusTimer, stats, agents]
 
     /// Live activities of the running tools.
     @Published private(set) var activities: [LiveActivity] = []
@@ -101,6 +116,16 @@ final class ToolCenter: ObservableObject {
             id: "focus.toggle", title: "Start or pause the focus timer", defaultShortcut: nil,
             isActive: { [weak self] in self?.focusTimer.isRunning ?? false },
             handler: { [weak self] in self?.focusTimer.toggle() }))
+        capture.registerShortcuts()
+        snap.registerShortcuts()
+        dictation.registerShortcuts()
+        meeting.registerShortcuts()
+        convert.registerShortcuts()
+        // The Convert tool arrived after people had set up their tools: switch it on once.
+        if !UserDefaults.standard.bool(forKey: "convertToolIntroduced") {
+            UserDefaults.standard.set(true, forKey: "convertToolIntroduced")
+            if !settings.enabledTools.contains(convert.id) { settings.enabledTools.append(convert.id) }
+        }
         cancellables = tools.map { tool in
             tool.$liveActivity
                 .receive(on: RunLoop.main)
@@ -117,7 +142,6 @@ final class ToolCenter: ObservableObject {
         var ids = settings.enabledTools.filter { $0 != tool.id }
         if on { ids.append(tool.id) }
         settings.enabledTools = tools.map(\.id).filter(ids.contains)
-        Haptics.play(.alignment)
         if !on { tool.switchedOff() }
         sync()
     }
@@ -141,17 +165,39 @@ final class ToolCenter: ObservableObject {
     /// The most urgent live activity among the running tools.
     var topActivity: LiveActivity? { activities.max { $0.priority < $1.priority } }
 
+    /// Passes a click on the closed notch to the tool whose activity it shows.
+    func activityClicked(_ activity: LiveActivity) {
+        // Clicking a conversion's progress ring cancels it.
+        if activity.toolID == "fileJob" {
+            ConvertQueue.shared.cancelAll()
+            ShareLinks.shared.cancel()
+            return
+        }
+        tools.first { $0.id == activity.toolID && $0.isRunning }?.liveActivityClicked()
+    }
+
     // MARK: File jobs
 
     /// A long file job (video export, GIF), shown as a progress ring beside the notch.
     private var job: LiveActivity?
 
+    /// Held while a file job runs. With the notch closed the app is in the background, and App
+    /// Nap would slow the job down: macOS throttles a napping app's encoders and timers.
+    private var jobActivity: NSObjectProtocol?
+    var isKeepingJobAwake: Bool { jobActivity != nil }
+
     /// Shows a job's progress (0…1), or clears it with nil.
-    func setJobProgress(_ progress: Double?, symbol: String = "gearshape.2.fill") {
+    func setJobProgress(_ progress: Double?, symbol: String = "gearshape.2.fill", cancellable: Bool = false) {
+        if progress != nil, jobActivity == nil {
+            jobActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Converting or exporting files")
+        } else if progress == nil, let activity = jobActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            jobActivity = nil
+        }
         job = progress.map {
             LiveActivity(toolID: "fileJob", priority: ActivityPriority.fileJob,
                          leading: .symbol(symbol, .white.opacity(0.85)),
-                         trailing: .ring($0, .cyan))
+                         trailing: .ring($0, .accentColor), handlesClick: cancellable)
         }
         collect()
     }

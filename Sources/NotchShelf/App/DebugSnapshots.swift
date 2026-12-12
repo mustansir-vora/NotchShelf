@@ -17,6 +17,21 @@ enum DebugSnapshots {
                 NSApp.terminate(nil)
                 return
             }
+            if ProcessInfo.processInfo.environment["NOTCHSHELF_SNAPSHOT_SET"] == "phase3" {
+                await phase3Snapshots(dir: dir)
+                NSApp.terminate(nil)
+                return
+            }
+            if ProcessInfo.processInfo.environment["NOTCHSHELF_SNAPSHOT_SET"] == "convert" {
+                await convertSnapshots(model: model, dir: dir)
+                NSApp.terminate(nil)
+                return
+            }
+            if ProcessInfo.processInfo.environment["NOTCHSHELF_SNAPSHOT_SET"] == "phase2" {
+                await phase2Snapshots(model: model, dir: dir)
+                NSApp.terminate(nil)
+                return
+            }
             snap(notch.debugContentView, to: dir, name: "1-collapsed")
 
             let settings = AppSettings.shared
@@ -69,6 +84,7 @@ enum DebugSnapshots {
             await wait(1.2)
             snap(notch.debugContentView, to: dir, name: "6-expanded-shelf")
             notch.vm.dropZone = .airDrop
+            notch.vm.dragTab = .shelf
             notch.vm.incomingDrag = true
             await wait(0.6)
             snap(notch.debugContentView, to: dir, name: "6b-shelf-dragging-airdrop")
@@ -77,6 +93,7 @@ enum DebugSnapshots {
             snap(notch.debugContentView, to: dir, name: "6c-shelf-dragging-storage")
             notch.vm.dropZone = nil
             notch.vm.incomingDrag = false
+            notch.vm.dragTab = nil
             notch.expand(tab: .home, pin: true)
             // Keep Home open through its snapshots even if the real pointer passes the notch.
             notch.lockInteraction()
@@ -163,10 +180,12 @@ enum DebugSnapshots {
             notch.expand(tab: .clipboard, pin: true)
             await wait(0.8)
             snap(notch.debugContentView, to: dir, name: "8-expanded-clipboard")
+            notch.vm.dragTab = .shelf
             notch.vm.incomingDrag = true
             await wait(0.8)
             snap(notch.debugContentView, to: dir, name: "9-expanded-drop-targets")
             notch.vm.incomingDrag = false
+            notch.vm.dragTab = nil
             notch.collapse()
 
             model.basketStore.add(samples)

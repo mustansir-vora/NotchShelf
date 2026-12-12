@@ -9,21 +9,24 @@ toggleable modules are "Tools".
 
 Sizes are rough: **S** is a few hours, **M** a day or two, **L** several days.
 
-> **Status, 11 December 2026: Phase 0 and Phase 1 are built** and pass 126 self-tests, plus the
-> real key-press check run from the installed app. What was built, and where it differs from
-> the plan, is under "Built" at the end of sections 3 and 4. Phase 2 is next.
+> **Status, 11 December 2026: Phases 0, 1 and 2 are built, and so are the conversion tools.**
+> Phase 2 adds screen capture and recording, window snapping, dictation, meeting controls and
+> synced lyrics. Per-app volume and the queue were dropped (your call, 11 December). The
+> conversions are described in [CONVERSIONS.md](CONVERSIONS.md). Phase 3 (share links and
+> message replies) is built too. What was built, and where it differs from the plan, is under
+> "Built" at the end of sections 3 to 6.
 
 ## 1. Where things stand
 
 | Area | Already in NotchShelf | Still to build |
 |---|---|---|
-| Shelf and floating basket | Drag in and out, AirDrop and storage zones, jiggle-to-open basket, move or copy to a folder, zip and unzip | Temporary share links |
-| File and media actions | Convert to PNG, JPEG, HEIC, TIFF, **BMP, GIF**; compress images; **video presets, Make GIF, Extract Audio**; remove background; OCR; combine into PDF; **Save to Downloads** | — |
-| Clipboard manager | Text, links, images and files; search; **pins**; **rich text**; **colour swatches**; **per-app exclusions**; OCR; ⌘⇧Space panel (**shortcut can be changed**); auto-paste | — |
+| Shelf and floating basket | Drag in and out, AirDrop and storage zones, jiggle-to-open basket, move or copy to a folder, zip and unzip, **share links that expire** | — |
+| File and media actions | **Convert tab and Convert to ▸ / Tools ▸ menus** for documents, PDF, images, video, audio, data and archives (see [CONVERSIONS.md](CONVERSIONS.md)); remove background; OCR; **Save to Downloads** | — |
+| Clipboard manager | Text, links, images and files; search; **pins**; **rich text**; **colour swatches**; **per-app exclusions**; OCR; panel with a shortcut you can change; **picking an item pastes it where the cursor is**; **Transform ▸** menu and **Data workspace** | — |
 | Phone sync | — | Skipped for now (decided 11 Dec) |
-| Media | Now Playing, seek, transport, live activity. **Open now launches YT Music** (fixed today) | Synced lyrics, queue, per-app volume |
-| Calls and messages | — | Mic and camera controls for Zoom, Teams and Meet; message replies |
-| Toggleable tools | A toggle per feature in Settings; **Tools framework and tab; focus timer, system stats, coding-agent status** | Window snapping, screenshots and recording, dictation |
+| Media | Now Playing, seek, transport, live activity, **synced lyrics** | Queue and per-app volume dropped (decided 11 Dec) |
+| Calls and messages | **Mic and camera controls** for Zoom, Teams, Webex, Slack, Discord, FaceTime and Meet; **iMessage replies, WhatsApp and Telegram drafts, banner replies (experimental)** | — |
+| Toggleable tools | Tools framework; focus timer, system stats, coding-agent status; **screen capture and recording, window snapping, dictation, meeting controls**, each in its own notch tab | — |
 
 **Lock Screen controls need no work.** The Mac Lock Screen already shows Now Playing for any
 player that reports to macOS, YT Music included. Apps can't add their own controls there.
@@ -172,13 +175,75 @@ supporting them costs little.
 | **Dictation** | Hold a shortcut and speak; the text is typed where your cursor is, or copied. Uses Apple's newer on-device speech model on macOS 26+ and the older on-device recogniser on 14–25. Nothing is sent online. | Microphone, Speech Recognition | M |
 | **Meeting controls** | Notices when Zoom, Teams or a Meet tab is using the mic and shows mic and camera buttons in the notch. The buttons press each app's own shortcut (Zoom ⌘⇧A/⌘⇧V, Teams ⌘⇧M/⌘⇧O, Meet ⌘D/⌘E). | Accessibility; Automation for the browser (to find the Meet tab) | M |
 | **Synced lyrics** | Looks up the song on LRCLIB by title, artist and length, and scrolls the lines in time on Home. Works with any player, YT Music included. Results are cached, and only the song details are sent. | Network | M |
-| **Per-app volume** | A slider per app that's playing sound. Works without installing an audio driver by tapping each app's audio and playing it back at your chosen level (macOS 14.2+; open-source apps do this on 15+). | System Audio Recording | L |
-| **Queue** | See the note below. | — | M |
 
-**About the queue:** your YT Music is a Safari web app, and web apps don't expose their queue
-to other apps. Showing and editing the queue needs a desktop YouTube Music app with an API.
-Pear Desktop (free, open source) has a local API with queue, volume and seek; Kaset (native)
-has AppleScript. NotchShelf would detect whichever is installed and show the queue only then.
+Per-app volume and the queue were planned here too, and dropped on 11 December 2026.
+
+### Built (11 December 2026)
+
+Five new tools, each off until switched on in Settings › Tools.
+
+**The notch's tabs.** The focus timer, system stats and coding agents still share the Tools
+tab, which now fits without scrolling. Screen capture, window snapping, dictation, meeting
+controls and Convert each get a tab of their own, to the right of the camera, with their
+options laid out there instead of only in Settings. Opening the notch goes to whatever is
+happening now (a recording, dictation, a call, a timer, an agent, a conversion, or music on
+Home); with nothing happening, it opens Home or the last view, as set in Settings.
+
+- **Screen capture.**
+  - Screenshots of an area, a window or the whole screen, through ScreenCaptureKit.
+    - Picking works like macOS's own tool: drag for an area, Space for a window, Return for
+      the screen, Escape to cancel.
+    - NotchShelf's own windows never appear in captures.
+    - Window shots get an optional soft shadow, and colours match macOS's own screenshots.
+  - Recordings of an area, a window or the screen, optionally with the Mac's sound, the
+    microphone (macOS 15+) and highlighted clicks (macOS 15+).
+    - The notch shows a red timer, and clicking it stops the recording.
+    - Results go on the shelf and into `~/Pictures/NotchShelf`.
+  - An option adds screenshots taken with ⌘⇧3/4/5 to the shelf.
+  - **Differs from the plan:** recording uses one path on every macOS version (frames straight
+    into a movie writer) instead of a separate macOS 15 recorder.
+- **Window snapping.**
+  - Halves, quarters, thirds, two-thirds, fill and center, with an optional gap.
+  - Dragging to an edge or corner shows a preview, and a snapped window dragged away gets its
+    size back.
+  - Shortcuts use ⌃⌥ with arrows, U/I/J/K, D/F/G, E/T, Return, C and Delete (restore).
+  - The notch tile has a button per layout.
+  - macOS 15+ has its own edge tiling, on by default. Settings warns when both are on, and
+    the bottom edge (thirds) is left to NotchShelf since macOS doesn't use it.
+- **Dictation.**
+  - Hold ⌥⇧Space and speak, or tap it to start and tap again to stop.
+  - On macOS 26+ it uses Apple's on-device dictation model, with punctuation; the model
+    downloads once per language. macOS 14–25 use the older on-device recogniser.
+  - The words appear in the notch as you speak and are typed where the cursor is. The
+    clipboard is put back afterwards, and the dictated text is kept out of clipboard history.
+- **Meeting controls.**
+  - Core Audio says when the microphone is in use; only then does NotchShelf check which app
+    has it.
+  - Zoom, Teams, Webex, Slack, Discord, FaceTime and Google Meet (a browser tab titled Meet)
+    are recognised.
+  - Mute and camera buttons press each app's own shortcut and hand the focus back. Zoom's
+    menus also show whether it's muted.
+  - An optional setting makes a click on the notch mute.
+  - **Not tested against live calls:** the shortcut delivery is tested on a stand-in window,
+    but each app's own response needs a real call. FaceTime has no shortcuts, so it only shows
+    the call.
+- **Synced lyrics.**
+  - Looks the song up on LRCLIB by title, artist, album and length. It retries with a tidied
+    title (no "(Official Video)", no "- Topic") and then by search, matching the length.
+  - The current and next lines scroll in time under the song in Now Playing on Home. There is
+    no separate lyrics tile or tab.
+  - Answers are cached on disk; "not found" is retried after three days.
+
+**Clipboard.** Clicking an item or pressing Return copies it and, when the cursor is in a
+text field or editor that takes a paste, pastes it there too. It checks the focused element
+through Accessibility and falls back to whether the app's own Edit › Paste is enabled.
+
+**Checks to try on real hardware:**
+- Area and window picking.
+- A real Zoom or Teams call.
+- Dictation into a few apps, such as Notes, a browser and Slack.
+- The self-tests that drag the real pointer and type (`NOTCHSHELF_TEST_INPUT=1`), run while
+  nobody is using the Mac.
 
 ## 6. Phase 3: share links and message replies
 
@@ -239,13 +304,56 @@ NotchShelf has no server, so links need a host. The options:
   versions, typing into the reply field is unconfirmed on recent macOS, and macOS 27.3 shows
   an indicator while it runs. It would be experimental.
 
+### Built (11 December 2026)
+
+**Share links.** Right-click shelf files › **Share Link ▸**.
+- **Litterbox (default).** The file is encrypted on the Mac with AES-256-GCM, in 1 MiB
+  records that can't be reordered, dropped or cut off unnoticed, under a new random key per
+  file. The upload carries no file name. The link is
+  `…/share/#l/<file>/<key>`: the part after `#` never reaches a server.
+  - The decrypt page is `docs/share/index.html`: one static file with no outside scripts and
+    a content policy that only lets it fetch from Litterbox. It downloads the file, decrypts it
+    with WebCrypto and offers it as a download; it never opens the file in the page.
+  - Litterbox allows any site to fetch its files (checked: it sends
+    `Access-Control-Allow-Origin: *`). Where a network blocks Litterbox, the page offers the
+    encrypted file to download by hand and decrypts it when it's dropped on the page.
+  - Expiry: 1, 12 or 24 hours, or 3 days. The first upload explains Litterbox once.
+  - **To do on your side:** enable GitHub Pages for the repository (Settings › Pages › Deploy
+    from a branch › `main`, folder `/docs`). Until then links point to a page that isn't up. Another address can be set in Settings › Shelf.
+- **Your Cloudflare R2 bucket.** Uploads go to `notchshelf/<random>/<name>` in your bucket
+  and the link is signed (SigV4) for 1, 3 or 7 days. A button checks the keys and adds a rule
+  that deletes uploads after 3 days, but only to a bucket with no lifecycle rules of its own,
+  since setting rules replaces all of them. The secret key is kept in the keychain. Removing an
+  R2 link deletes the file.
+- Several files, or a folder, are zipped into one link. Settings › Shelf lists the links until
+  a day after they expire. Clicking the progress ring cancels an upload.
+- **Not checked live:** no real upload was made while building this. Everything was tested
+  against a fake network, the signing against AWS's published examples, and the decrypt page
+  in WebKit on files encrypted by the app.
+
+**Messages** (a tool with its own tab, off until switched on).
+- Reads `~/Library/Messages/chat.db` read-only with Full Disk Access, checking for new rows
+  every 2 seconds while the tool is on. Text stored only in `attributedBody` is read by a small
+  parser rather than unarchiving, which can crash on bad data.
+- New messages show beside the notch with the unread count, which clears when they're read
+  on any device, and as a short banner (who and what, or only who).
+- The tab shows recent conversations and the latest messages. Replies go through the Messages
+  app by AppleScript, with the text passed as an argument so nothing in it can change the
+  script. Names come from Contacts when allowed.
+- **WhatsApp and Telegram drafts:** a phone number (or a Telegram @username) and text open the
+  chat with the text typed in, in the app if it's installed, else on the web.
+- **Banner replies (experimental, off by default):** Notification Center's banners are read
+  through Accessibility. The reply is typed through the banner's own Reply field. If that
+  can't be done, the reply is copied and the app brought forward.
+- **Not checked live:** no message was sent while building this, and banner replies were
+  tested on a made-up accessibility tree. Try a reply to yourself and a WhatsApp banner.
+
 ## 7. Suggested order
 
-1. Phase 0, then Phase 1. Each shipped feature goes out as its own CI build.
-2. Phase 2, starting with screenshots and recording, window snapping and dictation, then
-   meeting controls, lyrics and per-app volume.
-3. Phase 3: share links (Litterbox first, then R2), then iMessage replies and drafts, then
-   banner replies.
+1. Phase 0, then Phase 1. Done.
+2. Phase 2 and the conversion tools in [CONVERSIONS.md](CONVERSIONS.md). Done.
+3. Phase 3: share links, iMessage replies and drafts, banner replies. Done; needs the live
+   checks listed under "Built" in section 6.
 
 ## 8. Risks to keep in view
 

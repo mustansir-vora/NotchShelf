@@ -1,5 +1,6 @@
 import AppKit
 import UniformTypeIdentifiers
+import SwiftUI
 
 /// Development aid: `NOTCHSHELF_SELFTEST=1 NotchShelf` exercises the file actions on
 /// generated files in a temporary folder, prints PASS/FAIL lines and quits.
@@ -7,14 +8,40 @@ import UniformTypeIdentifiers
 enum SelfTest {
     static func runIfRequested() {
         guard ProcessInfo.processInfo.environment["NOTCHSHELF_SELFTEST"] != nil else { return }
+        // Tests run conversions and encode videos with the app in the background, where App Nap
+        // would slow them until they time out. The process quits when they're done.
+        _ = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "Self-test")
         Task { @MainActor in
             switch ProcessInfo.processInfo.environment["NOTCHSHELF_SELFTEST"] {
             case "tools": await toolTests()
             case "media": await mediaTests()
             case "clipboard": clipboardTests()
+            case "phase2": await phase2Tests(); meetingIconTests()
+            case "pointer": await pointerTests(); accentTests()
+            case "convert": await convertTests(); await markdownQueueTests()
+            case "markdown": await markdownQueueTests()
+            case "picker": await pickerProbe()
+            case "registry": listRegistry()
+            case "matrix": await matrixTests()
+            case "phase3": await phase3Tests()
+            case "testvideo": await testVideoProbe()
             default: await run()
             }
             NSApp.terminate(nil)
+        }
+    }
+
+    /// Makes the long test video a few times and says how long each took, to tell a slow
+    /// encoder from a stuck one.
+    static func testVideoProbe() async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("NotchShelfVideoProbe-\(UUID().uuidString.prefix(6))")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for attempt in 1...10 {
+            let url = dir.appendingPathComponent("Long \(attempt).mov")
+            let started = Date()
+            let ok = await makeTestVideo(at: url, seconds: 20, fps: 30, withAudio: true)
+            report("20-second test video, attempt \(attempt)", ok, String(format: "%.1f s", Date().timeIntervalSince(started)))
         }
     }
 
@@ -23,6 +50,11 @@ enum SelfTest {
         print("SELFTEST SKIP \(name) — \(reason)")
         fflush(stdout)
     }
+
+    /// Tests that move the real pointer, press keys or type into another app run only when
+    /// asked for, so they never fight with someone using the Mac.
+    static var realInputAllowed: Bool { ProcessInfo.processInfo.environment["NOTCHSHELF_TEST_INPUT"] == "1" }
+    static let realInputReason = "moves the pointer and types; run with NOTCHSHELF_TEST_INPUT=1 while nobody is using the Mac"
 
     static func report(_ name: String, _ ok: Bool, _ detail: String = "") {
         print("SELFTEST \(ok ? "PASS" : "FAIL") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
@@ -350,29 +382,147 @@ enum SelfTest {
         await wait(0.3)
         report("pointer far: collapsed + click-through", notch.vm.state == .collapsed && notch.debugIgnoresMouse)
 
+        // Hovering opens at what's happening (a coding agent at work, music…), else Home or
+        // the last view.
+        let expected = notch.openingTarget.tab
         notch.debugPointer(NSPoint(x: frame.midX, y: frame.maxY - 4))
         await wait(0.6)
-        report("hover on notch expands to Home", notch.vm.state == .expanded && !notch.debugIgnoresMouse && notch.vm.tab == .home)
+        report("hover on notch expands to \(expected.rawValue)",
+               notch.vm.state == .expanded && !notch.debugIgnoresMouse && notch.vm.tab == expected,
+               "\(notch.vm.state), \(notch.vm.tab.rawValue), click-through \(notch.debugIgnoresMouse)")
 
         notch.debugPointer(NSPoint(x: frame.midX + 200, y: frame.maxY - 100))
         await wait(0.6)
-        report("pointer inside panel keeps it open", notch.vm.state == .expanded)
+        report("pointer inside panel keeps it open", notch.vm.state == .expanded, "\(notch.vm.state)")
 
         notch.debugPointer(far)
         await wait(0.8)
         report("leaving collapses", notch.vm.state == .collapsed)
 
+        // File drags: left of the camera's centre goes to the shelf (and AirDrop), right of it
+        // to Convert, where their tabs sit.
+        let settings = AppSettings.shared
+        let center = ToolCenter.shared
+        let savedEnabled = settings.enabledTools
+        let savedShelf = settings.shelfEnabled
+        settings.shelfEnabled = true
+        if !settings.enabledTools.contains(center.convert.id) { center.setEnabled(center.convert, true) }
+        let tabBefore = notch.vm.tab
+        let top = frame.maxY - 50
+        func dragTo(_ offset: CGFloat) async -> NotchTab {
+            notch.debugDrag(began: false, at: NSPoint(x: frame.midX + offset, y: top))
+            await wait(0.12)
+            return notch.vm.visibleTab
+        }
+
         notch.debugDrag(began: true, at: NSPoint(x: frame.midX - 300, y: frame.midY))
         await wait(0.2)
-        report("file drag far away stays collapsed", notch.vm.state == .collapsed && notch.vm.incomingDrag)
-        notch.debugDrag(began: false, at: NSPoint(x: frame.midX + 60, y: frame.maxY - 50))
-        await wait(0.3)
-        report("file drag near notch opens the shelf", notch.vm.state == .expanded && notch.vm.incomingDrag && notch.vm.visibleTab == .shelf)
+        report("file drag far away stays collapsed, the shelf's side of the hint lit",
+               notch.vm.state == .collapsed && notch.vm.incomingDrag && notch.vm.activity == .dragHint
+                   && notch.vm.dragTab == .shelf, "\(notch.vm.state), \(String(describing: notch.vm.dragTab))")
+        let left = await dragTo(-60)
+        report("file drag left of the centre opens the shelf",
+               notch.vm.state == .expanded && left == .shelf, "\(notch.vm.state), \(left.rawValue)")
+        let path = [await dragTo(Self.sideMarginProbe), await dragTo(60), await dragTo(-Self.sideMarginProbe), await dragTo(-60)]
+        report("crossing the centre switches to Convert and back, and resting on the line doesn't",
+               path == [.shelf, .convert, .convert, .shelf], path.map(\.rawValue).joined(separator: " → "))
+        report("passing over the notch doesn't change the view it remembers", notch.vm.tab == tabBefore,
+               "\(tabBefore.rawValue) → \(notch.vm.tab.rawValue)")
         notch.debugDragEnded()
         notch.debugPointer(far)
         await wait(0.8)
-        report("drag end + leave collapses", notch.vm.state == .collapsed && !notch.vm.incomingDrag)
+        report("drag end + leave collapses",
+               notch.vm.state == .collapsed && !notch.vm.incomingDrag && notch.vm.dragTab == nil)
+
+        notch.debugDrag(began: true, at: NSPoint(x: frame.midX + 300, y: frame.midY))
+        let right = await dragTo(80)
+        report("file drag right of the centre opens Convert", notch.vm.state == .expanded && right == .convert,
+               "\(notch.vm.state), \(right.rawValue)")
+        notch.debugDragEnded()
+        notch.debugPointer(far)
+        await wait(0.8)
+
+        // A drag that begins inside the open notch (a screenshot from the Capture tab) leaves
+        // the view alone until it's taken out of the notch.
+        let opened = notch.openingTarget.tab
+        notch.expand(tab: opened)
+        notch.debugDrag(began: true, at: NSPoint(x: frame.midX + 150, y: frame.maxY - 100))
+        await wait(0.12)
+        let stayed = notch.vm.visibleTab == opened && notch.vm.dragTab == nil
+        let below = frame.maxY - notch.vm.topOffset - notch.vm.expandedSize.height - 30
+        notch.debugDrag(began: false, at: NSPoint(x: frame.midX + 150, y: below))
+        await wait(0.12)
+        let switched = notch.vm.visibleTab == .convert
+        report("a drag from inside the notch keeps its view until it leaves, then follows the side",
+               stayed && switched, "inside: \(stayed), outside: \(notch.vm.visibleTab.rawValue)")
+        notch.debugDragEnded()
+        notch.debugPointer(far)
+        await wait(0.8)
+
+        // With only one of them on, both sides go there.
+        let only = [NotchController.dragTarget(offset: 200, current: nil, shelf: true, convert: false),
+                    NotchController.dragTarget(offset: -200, current: nil, shelf: false, convert: true),
+                    NotchController.dragTarget(offset: -200, current: nil, shelf: false, convert: false)]
+        report("with only the shelf or only Convert on, every drop goes there; with neither, nowhere",
+               only == [.shelf, .convert, nil], only.map { $0?.rawValue ?? "nil" }.joined(separator: ", "))
+        settings.shelfEnabled = savedShelf
+        settings.enabledTools = savedEnabled
+        center.sync()
+        notch.debugReleasePointer()
     }
+
+    /// Highlights in the notch's windows are the accent colour, or red with the setting off.
+    private static func accentTests() {
+        let settings = AppSettings.shared
+        let saved = settings.hudMatchAccent
+        func colour<V: View>(of view: V) -> NSColor? {
+            let renderer = ImageRenderer(content: view.frame(width: 12, height: 12))
+            guard let image = renderer.cgImage else { return nil }
+            return NSBitmapImageRep(cgImage: image).colorAt(x: 6, y: 6)?.usingColorSpace(.sRGB)
+        }
+        func same(_ a: NSColor?, _ b: NSColor?) -> Bool {
+            guard let a, let b else { return false }
+            return abs(a.redComponent - b.redComponent) < 0.03 && abs(a.greenComponent - b.greenComponent) < 0.03
+                && abs(a.blueComponent - b.blueComponent) < 0.03
+        }
+        let system = colour(of: Rectangle().fill(Color.accentColor))
+        let red = colour(of: Rectangle().fill(Color.red))
+        settings.hudMatchAccent = true
+        let on = colour(of: Rectangle().fill(Color.accentColor).notchAccent())
+        let recordingOn = colour(of: Circle().fill(Color.accentColor).notchAccent())
+        settings.hudMatchAccent = false
+        let off = colour(of: Rectangle().fill(Color.accentColor).notchAccent())
+        let tintOff = colour(of: Rectangle().fill(.tint).notchAccent())
+        settings.hudMatchAccent = saved
+        report("the focus timer's focus colour is the highlight colour", FocusTimerTool.Phase.work.tint == .accentColor)
+        report("highlights use the system accent colour, or red with it switched off",
+               same(on, system) && same(recordingOn, system) && same(off, red) && same(tintOff, red),
+               "on \(on.map { String(format: "%.2f %.2f %.2f", $0.redComponent, $0.greenComponent, $0.blueComponent) } ?? "?"), "
+                   + "off \(off.map { String(format: "%.2f %.2f %.2f", $0.redComponent, $0.greenComponent, $0.blueComponent) } ?? "?")")
+    }
+
+    /// Every app in the meeting tab has its icon: its own when installed, else the one that ships
+    /// with NotchShelf (inside the app when run from it).
+    @MainActor static func meetingIconTests() {
+        var missing: [String] = []
+        var sources: [String] = []
+        for app in MeetingApp.catalogue {
+            let installed = !app.inBrowser && app.bundlePrefixes.contains { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil }
+            let icon = MeetingAppIcon.icon(for: app)
+            if icon == nil || (icon?.size.width ?? 0) < 16 { missing.append(app.name) }
+            sources.append("\(app.name): \(installed ? "installed" : app.bundledIcon.map { _ in "bundled" } ?? "none")")
+        }
+        report("every meeting app shows its icon", missing.isEmpty, missing.isEmpty ? sources.joined(separator: ", ") : "missing: \(missing.joined(separator: ", "))")
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            let inApp = MeetingApp.catalogue.compactMap(\.bundledIcon).filter {
+                Bundle.main.url(forResource: $0, withExtension: "png", subdirectory: "MeetingIcons") == nil
+            }
+            report("the app carries the meeting icons", inApp.isEmpty, inApp.joined(separator: ", "))
+        }
+    }
+
+    /// Just past the centre, inside the margin that keeps a side from flickering.
+    private static var sideMarginProbe: CGFloat { NotchController.sideMargin / 2 }
 
     private static func run() async {
         let fm = FileManager.default
@@ -470,6 +620,7 @@ enum SelfTest {
         report("audio output volume readable", AudioOutput.volume() != nil, "\(AudioOutput.volume().map { String(format: "%.2f", $0) } ?? "n/a")")
         report("display brightness readable", Brightness.get() != nil, "\(Brightness.get().map { String(format: "%.2f", $0) } ?? "n/a")")
         await pointerTests()
+        accentTests()
         await dayWheelTests()
         await homeLayoutTests()
         await monthViewTests()
@@ -477,6 +628,9 @@ enum SelfTest {
         await toolTests()
         await mediaTests()
         clipboardTests()
+        await phase2Tests()
+        meetingIconTests()
+        await phase3Tests()
         report("battery readable", BatteryMonitor.read() != nil, BatteryMonitor.read().map { "\($0.percent)% plugged=\($0.pluggedIn)" } ?? "desktop Mac")
     }
 }

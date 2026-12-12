@@ -15,11 +15,16 @@ enum NotchShelfApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if ProcessInfo.processInfo.environment["NOTCHSHELF_TESTWINDOW"] != nil {
+            TestWindowHost.show()
+            return
+        }
         AppModel.shared.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         AppModel.shared.stop()
+        if Paths.isTestRun { try? FileManager.default.removeItem(at: Paths.testRunFolder) }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

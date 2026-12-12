@@ -128,6 +128,7 @@ struct WidgetCard<Content: View>: View {
 
 struct HomeMediaCard: View {
     @ObservedObject var media: MediaController
+    @ObservedObject private var lyrics = ToolCenter.shared.lyrics
     /// The small tile shown once the player is closed, when the calendar has the room.
     var compact = false
     var artworkSize: CGFloat = 124
@@ -169,13 +170,17 @@ struct HomeMediaCard: View {
                             Spacer(minLength: 0)
                             AudioBars(playing: info.isPlaying, color: media.accent)
                         }
+                        if lyrics.isRunning && lyrics.status == .synced {
+                            LyricsLines(tool: lyrics, media: media)
+                                .padding(.top, 6)
+                                .transition(.opacity)
+                        }
                         Spacer(minLength: 2)
                         ProgressScrubber(media: media)
                         HStack(spacing: 18) {
                             Spacer()
                             TransportButton(symbol: "backward.fill", size: 15) { media.previous() }
                             TransportButton(symbol: info.isPlaying ? "pause.fill" : "play.fill", size: 22) {
-                                Haptics.play(.generic)
                                 media.togglePlayPause()
                             }
                             TransportButton(symbol: "forward.fill", size: 15) { media.next() }
@@ -256,7 +261,6 @@ struct HomeMediaCard: View {
                     Spacer(minLength: 0)
                     TransportButton(symbol: "backward.fill", size: 12) { media.previous() }
                     TransportButton(symbol: info.isPlaying ? "pause.fill" : "play.fill", size: 18) {
-                        Haptics.play(.generic)
                         media.togglePlayPause()
                     }
                     TransportButton(symbol: "forward.fill", size: 12) { media.next() }

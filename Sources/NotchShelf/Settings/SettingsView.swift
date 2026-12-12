@@ -64,12 +64,21 @@ private struct GeneralSettings: View {
                 } else {
                     Text("Click the notch to open it.").font(.caption).foregroundStyle(.secondary)
                 }
-                Picker("Hovering opens", selection: $settings.hoverOpensHome) {
+                Picker("When nothing's happening, open", selection: $settings.hoverOpensHome) {
                     Text("Home (Now Playing & Calendar)").tag(true)
-                    Text("Last used view").tag(false)
+                    Text("The last view used").tag(false)
                 }
-                .disabled(!settings.expandOnHover)
+                Text("Otherwise the notch opens at what's happening: a recording, dictation, a call, a timer or a coding agent opens its tile in Tools, a file being processed opens the Shelf, and music opens Home.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("Hide the island when idle (Macs without a notch)", isOn: $settings.hideIdlePill)
+            }
+            Section {
+                Toggle("Use the system accent colour", isOn: $settings.hudMatchAccent)
+            } header: {
+                Text("Colour")
+            } footer: {
+                Text("Buttons, switches, selections, drop zones, progress, recording and the calendar use your Mac's accent colour, and so do the HUD's bars. Off, they're red and the HUD is white. Warnings such as a muted microphone stay red, and the Capture tab's buttons stay white.")
             }
             Section {
                 Toggle("Haptic feedback", isOn: $settings.hapticFeedback)
@@ -121,6 +130,7 @@ private struct ShelfSettings: View {
             } footer: {
                 Text("Text, images and links you drop are saved as files in the stash folder.")
             }
+            ShareLinkSettings(settings: settings)
         }
         .formStyle(.grouped)
     }
@@ -174,8 +184,6 @@ private struct HomeSettings: View {
             .onAppear { media.refreshPlayers() }
             Section {
                 Toggle("Show the calendar on Home", isOn: $settings.showCalendar)
-                Toggle("Highlight today and the selected day in the accent colour", isOn: $settings.hudMatchAccent)
-                    .disabled(!settings.showCalendar)
                 HStack {
                     switch calendar.access {
                     case .granted:
@@ -196,7 +204,7 @@ private struct HomeSettings: View {
             } header: {
                 Text("Calendar")
             } footer: {
-                Text("Hover the left or right end of the day strip to spin through days (further out is faster), or swipe or scroll over it. Every day that passes gives a haptic tick. Click a day to jump to it, and click an event to open it in Calendar. With the accent colour off, the highlight is red. This is the same Match accent colour option as in the HUD tab.")
+                Text("Hover the left or right end of the day strip to spin through days (further out is faster), or swipe or scroll over it. Every day that passes gives a haptic tick. Click a day to jump to it, and click an event to open it in Calendar. Today and the selected day are highlighted in your accent colour, or red with Use the system accent colour off (in General).")
             }
         }
         .formStyle(.grouped)
@@ -225,7 +233,7 @@ private struct HUDSettings: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("Glowing effect", isOn: Binding(get: { settings.hudGlow }, set: { settings.hudGlow = $0; preview() }))
-                Toggle("Match accent colour (HUD and calendar)", isOn: Binding(get: { settings.hudMatchAccent }, set: { settings.hudMatchAccent = $0; preview() }))
+                Toggle("Use the system accent colour (everywhere)", isOn: Binding(get: { settings.hudMatchAccent }, set: { settings.hudMatchAccent = $0; preview() }))
                 Toggle("Show percentage", isOn: Binding(get: { settings.hudShowPercent }, set: { settings.hudShowPercent = $0; preview() }))
                 HStack {
                     Button("Preview Volume") { preview() }
@@ -335,7 +343,10 @@ private struct ClipboardSettings: View {
                 Text("You can also right-click an item in the history to stop keeping copies from its app.")
             }
             Section {
-                Toggle("Paste automatically when picking an item", isOn: $settings.pasteOnSelect)
+                Toggle("Paste the item where the cursor is, too", isOn: $settings.pasteOnSelect)
+                Text("Clicking an item or pressing Return always copies it. When the cursor is in a text field or document, it's pasted there as well.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 if settings.pasteOnSelect && !trusted {
                     HStack {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)

@@ -15,7 +15,7 @@ final class NotchViewModel: ObservableObject {
         case tool(LiveActivity)
     }
 
-    enum DropZone { case shelf, airDrop }
+    enum DropZone { case shelf, airDrop, convert }
 
     @Published var state: State = .collapsed
     @Published var tab: NotchTab = AppSettings.shared.lastTab {
@@ -28,6 +28,10 @@ final class NotchViewModel: ObservableObject {
     @Published var isHovering = false
     /// True while something that isn't from our own shelf is being dragged anywhere on screen.
     @Published var incomingDrag = false
+    /// Where a file dragged over the notch goes: the shelf (with AirDrop) when it's left of the
+    /// camera's centre, Convert when it's right of it, as their tabs sit. Nil until the drag
+    /// is near enough to say.
+    @Published var dragTab: NotchTab?
     @Published var dropZone: DropZone?
     /// Frame of the AirDrop drop zone in hosting-view coordinates (top-left origin).
     @Published var airDropFrame: CGRect = .zero
@@ -51,7 +55,25 @@ final class NotchViewModel: ObservableObject {
     var headerHeight: CGFloat { hasNotch ? max(notchSize.height, 30) : 36 }
 
     var expandedSize: CGSize {
-        CGSize(width: max(720, notchSize.width + 530), height: headerHeight + 196)
+        let settings = AppSettings.shared
+        return CGSize(width: expandedWidth(left: NotchTab.leftTabs.filter(settings.isEnabled).count,
+                                           tools: NotchTab.toolTabs.filter(settings.isEnabled).count),
+                      height: headerHeight + 196)
+    }
+
+    /// The widest the open notch can get, with every tab switched on. The window is made at
+    /// least this wide so switching tools on never clips the notch.
+    var widestExpandedWidth: CGFloat {
+        expandedWidth(left: NotchTab.leftTabs.count, tools: NotchTab.toolTabs.count)
+    }
+
+    /// The open notch fits the widest side of the header: the tabs on the left, or the tool
+    /// tabs, the shelf's three buttons and Settings on the right, on both sides of the camera.
+    /// It keeps one width whichever tab is showing.
+    private func expandedWidth(left: Int, tools: Int) -> CGFloat {
+        let right = CGFloat(tools) * 32 + (tools > 0 ? 11 : 0) + 4 * 28
+        let side = max(CGFloat(left) * 32, right)
+        return max(720, notchSize.width + 530, notchSize.width + 16 + 2 * side + 52)
     }
 
     /// Width of the gap in the middle of the collapsed notch (the camera housing).
@@ -94,8 +116,9 @@ final class NotchViewModel: ObservableObject {
 
     var hudStyle: HUDStyle { AppSettings.shared.hudStyle }
 
-    /// The view the user is looking at (a file drag always shows the shelf).
-    var visibleTab: NotchTab { incomingDrag && AppSettings.shared.shelfEnabled ? .shelf : tab }
+    /// The view the user is looking at: while a file is dragged over the notch, the shelf or
+    /// Convert, whichever side of the camera it's on.
+    var visibleTab: NotchTab { incomingDrag ? dragTab ?? tab : tab }
 
     /// On Macs without a notch the idle pill can be hidden until it has something to show.
     var isIdleHidden: Bool {

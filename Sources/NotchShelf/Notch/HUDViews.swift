@@ -47,19 +47,25 @@ struct CollapsedNotchView: View {
                     LiveActivityPieceView(piece: activity.trailing)
                 }
             case .dragHint:
+                // Each side shows where a drop on that side goes: the shelf on the left, Convert
+                // on the right. The side the pointer is on is lit.
                 sides {
-                    Image(systemName: "tray.and.arrow.down.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .symbolEffect(.pulse)
+                    dragHintIcon(settings.shelfEnabled ? "tray.and.arrow.down.fill" : "arrow.down",
+                                 lit: vm.dragTab != .convert || !settings.shelfEnabled)
                 } trailing: {
-                    Image(systemName: "arrow.down")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(Color.accentColor)
-                        .symbolEffect(.pulse)
+                    dragHintIcon(settings.isEnabled(.convert) ? NotchTab.convert.symbol : "arrow.down",
+                                 lit: vm.dragTab != .shelf || !settings.isEnabled(.convert))
                 }
             }
         }
+    }
+
+    private func dragHintIcon(_ symbol: String, lit: Bool) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: symbol == "arrow.down" ? 12 : 13, weight: symbol == "arrow.down" ? .bold : .semibold))
+            .foregroundStyle(lit ? Color.accentColor : .white.opacity(0.45))
+            .symbolEffect(.pulse, isActive: lit)
+            .animation(.easeOut(duration: 0.15), value: lit)
     }
 
     private func sides<L: View, T: View>(hugging: Bool = false, @ViewBuilder leading: () -> L,

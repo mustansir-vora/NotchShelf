@@ -82,6 +82,8 @@ final class ShortcutCenter: ObservableObject {
         /// Whether the feature behind the shortcut is switched on.
         let isActive: () -> Bool
         let handler: () -> Void
+        /// Called when the shortcut's key is let go, for hold-to-use features like dictation.
+        var onRelease: (() -> Void)? = nil
     }
 
     private(set) var actions: [Action] = []
@@ -151,9 +153,10 @@ final class ShortcutCenter: ObservableObject {
             hotKeys[action.id] = nil
             if let wanted {
                 let handler = action.handler
-                hotKeys[action.id] = HotKey(shortcut: wanted) {
+                let release = action.onRelease
+                hotKeys[action.id] = HotKey(shortcut: wanted, handler: {
                     MainActor.assumeIsolated { handler() }
-                }
+                }, onRelease: release.map { release in { MainActor.assumeIsolated { release() } } })
             }
         }
     }
@@ -243,10 +246,11 @@ final class HotKey {
     private var reference: EventHotKeyRef?
     private let identifier: UInt32
     private static var handlers: [UInt32: () -> Void] = [:]
+    private static var releaseHandlers: [UInt32: () -> Void] = [:]
     private static var nextIdentifier: UInt32 = 1
     private static var handlerInstalled = false
 
-    init?(shortcut: Shortcut, handler: @escaping () -> Void) {
+    init?(shortcut: Shortcut, handler: @escaping () -> Void, onRelease: (() -> Void)? = nil) {
         self.shortcut = shortcut
         Self.installHandler()
         identifier = Self.nextIdentifier
@@ -256,12 +260,14 @@ final class HotKey {
                                          GetApplicationEventTarget(), 0, &reference)
         guard status == noErr else { return nil }
         Self.handlers[identifier] = handler
+        Self.releaseHandlers[identifier] = onRelease
     }
 
     func unregister() {
         if let reference { UnregisterEventHotKey(reference) }
         reference = nil
         Self.handlers[identifier] = nil
+        Self.releaseHandlers[identifier] = nil
     }
 
     deinit { unregister() }
@@ -269,14 +275,18 @@ final class HotKey {
     private static func installHandler() {
         guard !handlerInstalled else { return }
         handlerInstalled = true
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+                     EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
         InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
             var hotKeyID = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                               nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
             let id = hotKeyID.id
-            DispatchQueue.main.async { HotKey.handlers[id]?() }
+            let released = GetEventKind(event) == UInt32(kEventHotKeyReleased)
+            DispatchQueue.main.async {
+                if released { HotKey.releaseHandlers[id]?() } else { HotKey.handlers[id]?() }
+            }
             return noErr
-        }, 1, &spec, nil, nil)
+        }, 2, &specs, nil, nil)
     }
 }

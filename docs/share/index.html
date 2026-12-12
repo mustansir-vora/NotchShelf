@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://litter.catbox.moe; img-src data:; base-uri 'none'; form-action 'none'">
+<title>A file shared with NotchShelf</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f5f5f7; --card: #fff; --text: #1d1d1f; --muted: #6e6e73; --line: #d2d2d7; --accent: #0071e3; --bad: #d70015; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #000; --card: #1c1c1e; --text: #f5f5f7; --muted: #98989d; --line: #3a3a3c; --accent: #0a84ff; --bad: #ff453a; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text);
+         font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; padding: 24px; }
+  main { width: min(440px, 100%); background: var(--card); border-radius: 18px; padding: 28px; box-shadow: 0 8px 40px rgba(0,0,0,.08); }
+  h1 { font-size: 19px; margin: 0 0 4px; }
+  p { margin: 8px 0; color: var(--muted); }
+  .file { display: flex; gap: 12px; align-items: center; margin: 18px 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; }
+  .file svg { flex: none; }
+  .name { font-weight: 600; word-break: break-all; color: var(--text); }
+  .bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin: 16px 0 6px; }
+  .bar div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  button, .button { appearance: none; border: 0; border-radius: 10px; background: var(--accent); color: #fff; font: inherit; font-weight: 600;
+           padding: 11px 18px; cursor: pointer; width: 100%; text-align: center; text-decoration: none; display: block; }
+  .secondary { background: transparent; color: var(--accent); padding: 8px; }
+  .drop { margin-top: 14px; border: 1.5px dashed var(--line); border-radius: 12px; padding: 18px; text-align: center; color: var(--muted); cursor: pointer; }
+  .drop.over { border-color: var(--accent); color: var(--accent); }
+  .error { color: var(--bad); }
+  .foot { font-size: 12px; margin-top: 18px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Opening a shared file…</h1>
+  <p id="lead">It was encrypted before it left the sender's Mac. Your browser decrypts it with the key in this link.</p>
+
+  <div id="progress" hidden>
+    <div class="bar"><div id="fill"></div></div>
+    <p id="progressText"></p>
+  </div>
+
+  <div id="ready" hidden>
+    <div class="file">
+      <svg width="28" height="34" viewBox="0 0 28 34" aria-hidden="true"><path d="M3 1h15l9 9v20a3 3 0 0 1-3 3H3a2 2 0 0 1-2-2V3a2 2 0 0 1 2-2z" fill="none" stroke="currentColor" stroke-opacity=".5" stroke-width="1.5"/><path d="M18 1v9h9" fill="none" stroke="currentColor" stroke-opacity=".5" stroke-width="1.5"/></svg>
+      <div><div class="name" id="fileName"></div><p id="fileSize" style="margin:0"></p></div>
+    </div>
+    <a class="button" id="save" href="#">Download</a>
+  </div>
+
+  <div id="manual" hidden>
+    <a class="button secondary" id="encryptedLink" href="#" rel="noreferrer">Download the encrypted file</a>
+    <label class="drop" id="drop">Then drop it here, or click to choose it
+      <input type="file" id="picker" hidden>
+    </label>
+  </div>
+
+  <p class="foot">Shared with NotchShelf. The file is decrypted on this device; nothing is sent anywhere.</p>
+</main>
+<script>
+"use strict";
+// The NSL1 format, as written by NotchShelf (Share/ShareCrypto.swift): "NSL1", then records of a
+// 4-byte big-endian length and AES-256-GCM ciphertext with its tag. Record 0 is JSON {name, type,
+// size}; the rest are the file. Record i uses the nonce 8 zero bytes + i (big-endian) and
+// authenticates one byte: 1 for the last record, 0 otherwise.
+const NSL = (() => {
+  const MAGIC = [0x4e, 0x53, 0x4c, 0x31];
+  const damaged = () => new Error("The file couldn't be decrypted: the link is incomplete or the file was changed.");
+
+  function fromBase64URL(text) {
+    let s = String(text).replace(/-/g, "+").replace(/_/g, "/");
+    while (s.length % 4) s += "=";
+    const bin = atob(s);
+    return Uint8Array.from(bin, c => c.charCodeAt(0));
+  }
+
+  function nonce(i) {
+    const n = new Uint8Array(12);
+    new DataView(n.buffer).setUint32(8, i);
+    return n;
+  }
+
+  function safeName(name) {
+    const clean = String(name || "").replace(/[\/\\:\u0000-\u001f\u007f]/g, "-").replace(/^[.\s]+/, "").slice(0, 200);
+    return clean || "download";
+  }
+
+  // "#l/<file>/<key>": a Litterbox file and its key.
+  function parseLink(hash) {
+    const m = /^#l\/([A-Za-z0-9]{1,64}\.[A-Za-z0-9]{1,8})\/([A-Za-z0-9_-]{43})$/.exec(hash || "");
+    return m ? { url: "https://litter.catbox.moe/" + m[1], key: m[2] } : null;
+  }
+
+  async function decrypt(bytes, keyText, onProgress) {
+    let raw;
+    try { raw = fromBase64URL(keyText); } catch { raw = null; }
+    if (!raw || raw.length !== 32) throw new Error("The link is incomplete: its key is missing or cut short.");
+    const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["decrypt"]);
+    if (bytes.length < 4 || MAGIC.some((b, i) => bytes[i] !== b)) throw new Error("This isn't a file shared with NotchShelf.");
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const records = [];
+    let offset = 4;
+    while (offset < bytes.length) {
+      if (bytes.length - offset < 4) throw damaged();
+      const length = view.getUint32(offset);
+      offset += 4;
+      if (length < 16 || bytes.length - offset < length) throw damaged();
+      records.push(bytes.subarray(offset, offset + length));
+      offset += length;
+    }
+    if (!records.length) throw damaged();
+    let header = null;
+    const parts = [];
+    for (let i = 0; i < records.length; i++) {
+      const last = i === records.length - 1;
+      let plain;
+      try {
+        plain = new Uint8Array(await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: nonce(i), additionalData: new Uint8Array([last ? 1 : 0]), tagLength: 128 }, key, records[i]));
+      } catch { throw damaged(); }
+      if (i === 0) {
+        try { header = JSON.parse(new TextDecoder().decode(plain)); } catch { throw damaged(); }
+      } else {
+        parts.push(plain);
+      }
+      if (onProgress) onProgress((i + 1) / records.length);
+    }
+    const size = parts.reduce((n, p) => n + p.length, 0);
+    if (!header || size !== header.size) throw damaged();
+    return { name: safeName(header.name), size, parts };
+  }
+
+  return { decrypt, parseLink, safeName };
+})();
+window.NSL = NSL;
+
+(() => {
+  const $ = id => document.getElementById(id);
+  const link = NSL.parseLink(location.hash);
+  let objectURL = null;
+
+  function formatSize(n) {
+    const units = ["bytes", "KB", "MB", "GB"];
+    let i = 0;
+    while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
+    return (i ? n.toFixed(n < 10 ? 1 : 0) : n) + " " + units[i];
+  }
+
+  function show(id, on) { $(id).hidden = !on; }
+
+  function progress(text, fraction) {
+    show("progress", true);
+    $("progressText").textContent = text;
+    $("fill").style.width = Math.round(Math.max(0, Math.min(1, fraction)) * 100) + "%";
+  }
+
+  function fail(title, message) {
+    $("title").textContent = title;
+    $("lead").textContent = message;
+    $("lead").classList.add("error");
+    show("progress", false);
+  }
+
+  async function finish(bytes) {
+    progress("Decrypting…", 0);
+    const file = await NSL.decrypt(bytes, link.key, f => progress("Decrypting…", f));
+    // Downloaded as plain bytes, never opened in the page.
+    if (objectURL) URL.revokeObjectURL(objectURL);
+    objectURL = URL.createObjectURL(new Blob(file.parts, { type: "application/octet-stream" }));
+    const save = $("save");
+    save.href = objectURL;
+    save.download = file.name;
+    $("fileName").textContent = file.name;
+    $("fileSize").textContent = formatSize(file.size);
+    $("title").textContent = "Ready to download";
+    $("lead").classList.remove("error");
+    show("progress", false);
+    show("manual", false);
+    show("ready", true);
+  }
+
+  async function fetchFile() {
+    progress("Downloading…", 0);
+    let response;
+    try {
+      response = await fetch(link.url, { credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
+    } catch {
+      fail("The file host couldn't be reached", "Some networks block it. You can download the encrypted file yourself and drop it below; it's decrypted right here.");
+      offerManual();
+      return;
+    }
+    if (response.status === 404) { fail("This link has expired", "Shared files are deleted when their link expires. Ask the sender for a new one."); return; }
+    if (!response.ok) { fail("The file couldn't be downloaded", "The file host answered " + response.status + ". Try again in a moment."); offerManual(); return; }
+    const total = Number(response.headers.get("Content-Length")) || 0;
+    const reader = response.body.getReader();
+    const chunks = [];
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.length;
+      progress("Downloading… " + formatSize(received) + (total ? " of " + formatSize(total) : ""), total ? received / total : 0);
+    }
+    const bytes = new Uint8Array(received);
+    let at = 0;
+    for (const c of chunks) { bytes.set(c, at); at += c.length; }
+    try { await finish(bytes); } catch (e) { fail("The file couldn't be opened", e.message); }
+  }
+
+  function offerManual() {
+    $("encryptedLink").href = link.url;
+    show("manual", true);
+  }
+
+  async function readLocal(file) {
+    if (!file) return;
+    try { await finish(new Uint8Array(await file.arrayBuffer())); } catch (e) { fail("The file couldn't be opened", e.message); }
+  }
+
+  $("picker").addEventListener("change", e => readLocal(e.target.files[0]));
+  const drop = $("drop");
+  drop.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", e => { e.preventDefault(); drop.classList.remove("over"); readLocal(e.dataTransfer.files[0]); });
+
+  if (!window.crypto || !crypto.subtle) {
+    fail("This browser can't decrypt the file", "Open the link in an up-to-date browser over https.");
+  } else if (!link) {
+    fail("This link is incomplete", "Copy the whole link, including everything after the #, and open it again.");
+  } else {
+    fetchFile();
+  }
+})();
+</script>
+</body>
+</html>

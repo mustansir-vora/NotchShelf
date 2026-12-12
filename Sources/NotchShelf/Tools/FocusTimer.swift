@@ -18,7 +18,8 @@ final class FocusTimerTool: NotchTool {
 
         var tint: Color {
             switch self {
-            case .work: return Color(red: 1, green: 0.42, blue: 0.32)
+            // Focus is the highlight colour (the accent colour, or red); breaks keep their own.
+            case .work: return .accentColor
             case .shortBreak: return Color(red: 0.3, green: 0.85, blue: 0.55)
             case .longBreak: return Color(red: 0.35, green: 0.75, blue: 1)
             }
@@ -87,7 +88,6 @@ final class FocusTimerTool: NotchTool {
         if remaining <= 0 { remaining = duration(of: phase) }
         endDate = now().addingTimeInterval(remaining)
         ticking = true
-        Haptics.play(.alignment)
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
