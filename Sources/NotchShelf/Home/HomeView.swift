@@ -172,6 +172,7 @@ struct HomeMediaCard: View {
                         }
                         if lyrics.isRunning && lyrics.status == .synced {
                             LyricsLines(tool: lyrics, media: media)
+                                .help(lyrics.source.map { "Lyrics from \($0)" } ?? "")
                                 .padding(.top, 6)
                                 .transition(.opacity)
                         }

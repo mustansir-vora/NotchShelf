@@ -197,6 +197,8 @@ final class AppSettings: ObservableObject {
     @Pref("meetingClickToMute") var meetingClickToMute = false
     /// Covers macOS's call panel with a still picture of the screen while the buttons use it.
     @Pref("meetingCoverPanel") var meetingCoverPanel = true
+    /// With YouTube Music playing, its own lyrics come first, LRCLIB's after.
+    @Pref("lyricsFromYouTubeMusic") var lyricsFromYouTubeMusic = true
 
     // Convert
     /// Use Pages, Keynote and Numbers for Office files when they're installed.

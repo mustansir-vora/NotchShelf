@@ -27,6 +27,7 @@ enum SelfTest {
             case "testvideo": await testVideoProbe()
             case "meetings": await meetingTests()
             case "meetinglive": await meetingLiveTests()
+            case "lyricslive": await lyricsLiveTests()
             default: await run()
             }
             NSApp.terminate(nil)
