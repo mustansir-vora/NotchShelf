@@ -3,7 +3,12 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreAudio
 import CoreMediaIO
+import OSLog
 import SwiftUI
+
+/// The steps the meeting buttons take, in the system log (subsystem local.notchshelf.app,
+/// category meetings): which control was pressed and how long each wait took, nothing more.
+let meetingLog = Logger(subsystem: "local.notchshelf.app", category: "meetings")
 
 /// A key press sent to a meeting app.
 struct KeyCombo: Equatable {
@@ -19,6 +24,10 @@ struct CallControl: Equatable {
     var label: String?
     /// A menu item's title, for an item in a menu the steps before it opened.
     var title: String?
+    /// Titles any of which will do, for a prompt worded differently from one time to the next.
+    var titles: [String]?
+    /// An emoji button (Meet's reactions), whatever skin tone the app shows it in.
+    var emoji: String?
     /// One of the control's own named actions (such as Stop) to use instead of pressing it.
     var action: String?
     /// The kind of control, when another element shares its identifier.
@@ -28,17 +37,30 @@ struct CallControl: Equatable {
         self.id = id
         self.role = role
     }
-    init(label: String, action: String? = nil) {
+    init(label: String, action: String? = nil, role: String? = nil) {
         self.label = label
         self.action = action
+        self.role = role
     }
     init(menuItem title: String) { self.title = title }
+    init(oneOf titles: [String]) { self.titles = titles }
+    init(emoji: String) { self.emoji = emoji }
+
+    /// The emoji with any skin tone taken out, to compare 👍 with 👍🏽.
+    static func withoutSkinTone(_ emoji: String) -> String {
+        String(String.UnicodeScalarView(emoji.unicodeScalars.filter { !(0x1F3FB...0x1F3FF).contains($0.value) }))
+    }
 
     func matches(_ element: AXUIElement) -> Bool {
         let found: Bool
         if let id { found = (AXHelpers.attribute(element, kAXIdentifierAttribute) as? String) == id }
         else if let label { found = (AXHelpers.attribute(element, kAXDescriptionAttribute) as? String)?.hasPrefix(label) == true }
         else if let title { found = AXHelpers.title(element)?.hasPrefix(title) == true }
+        else if let titles { found = AXHelpers.title(element).map { name in titles.contains { name.hasPrefix($0) } } == true }
+        else if let emoji {
+            let label = (AXHelpers.attribute(element, kAXDescriptionAttribute) as? String) ?? ""
+            found = label.count == 1 && Self.withoutSkinTone(label) == Self.withoutSkinTone(emoji)
+        }
         else { found = false }
         guard found, role == nil || (AXHelpers.attribute(element, kAXRoleAttribute) as? String) == role else { return false }
         // Text with the same words isn't the control: it must be something that can be pressed,
@@ -82,9 +104,23 @@ struct MeetingAction: Equatable, Identifiable {
     /// The steps open macOS's screen-sharing picker, where NotchShelf picks the whole screen
     /// straight away. A share started in the app itself is on once something is picked there.
     var opensSharingPicker = false
+    /// The steps after the first answer something the press opens in the middle of the screen
+    /// (Safari's "Allow to Share Screen"): it's done under a still picture of the screen, and
+    /// your app is put back in front after.
+    var answersPrompt = false
+    /// Opens a row of the call's emoji in the notch instead of pressing anything; the one
+    /// picked is sent (Meet's reactions).
+    var picksReaction = false
 
     func title(on: Bool) -> String { on ? onTitle ?? title : title }
     func symbol(on: Bool) -> String { on ? onSymbol ?? symbol + ".fill" : symbol }
+}
+
+/// A call's reactions (Google Meet's emoji): the control that opens their bar in the call page,
+/// and the emoji the app offers, shown until the page has shown its own.
+struct MeetingReactions {
+    let opener: CallControl
+    let standard: [String]
 }
 
 /// A video-call app NotchShelf knows how to drive.
@@ -99,6 +135,16 @@ struct MeetingApp: Equatable {
     var cameraMenu: (start: String, stop: String)?
     /// Google Meet runs in a browser tab, found by its window title.
     var inBrowser = false
+    /// Buttons in the call page that mute and unmute (Google Meet's "Turn off microphone" and
+    /// "Turn on microphone"): the one showing says whether the call is muted.
+    var muteButtons: (mute: String, unmute: String)?
+    var cameraButtons: (stop: String, start: String)?
+    /// The call page's buttons work where its window is (behind other windows, in the Dock or
+    /// hidden), so they're pressed without bringing it forward.
+    var pressesInPlace = false
+    /// What the call page shows only during a call (Meet's Leave call), so a lobby or a call
+    /// that's over isn't shown as one.
+    var inCallWhen: CallControl?
     /// System services that carry the app's call sound (their exact bundle IDs). Their use of
     /// the mic counts as the app's call only while the app is open.
     var services: [String] = []
@@ -111,9 +157,11 @@ struct MeetingApp: Equatable {
     var panelCamera: CallControl?
     /// More of what the call window offers, shown as buttons in the notch.
     var actions: [MeetingAction] = []
+    /// The call's reactions, sent from the notch: see `MeetingReactions`.
+    var reactions: MeetingReactions?
 
-    var canMute: Bool { mute != nil || muteMenu != nil }
-    var canSwitchCamera: Bool { camera != nil || cameraMenu != nil || cameraSwitch != nil }
+    var canMute: Bool { mute != nil || muteMenu != nil || muteButtons != nil }
+    var canSwitchCamera: Bool { camera != nil || cameraMenu != nil || cameraSwitch != nil || cameraButtons != nil }
 
     /// The icon shown when the app isn't installed: Resources/MeetingIcons/<name>.png, from
     /// each maker's App Store listing. FaceTime is always on the Mac.
@@ -178,7 +226,34 @@ struct MeetingApp: Equatable {
                                     "com.microsoft.edgemac", "com.brave.Browser", "org.mozilla.firefox",
                                     "com.vivaldi.Vivaldi", "com.operasoftware.Opera"],
                    mute: KeyCombo(key: kVK_ANSI_D, flags: .maskCommand, display: "⌘D"),
-                   camera: KeyCombo(key: kVK_ANSI_E, flags: .maskCommand, display: "⌘E"), inBrowser: true),
+                   camera: KeyCombo(key: kVK_ANSI_E, flags: .maskCommand, display: "⌘E"), inBrowser: true,
+                   muteButtons: ("Turn off microphone", "Turn on microphone"),
+                   cameraButtons: ("Turn off camera", "Turn on camera"),
+                   pressesInPlace: true, inCallWhen: CallControl(label: "Leave call"),
+                   actions: [
+                       MeetingAction(title: "Raise Hand", symbol: "hand.raised",
+                                     steps: [CallControl(label: "Raise hand")],
+                                     onWhen: CallControl(label: "Lower hand"), offSteps: [CallControl(label: "Lower hand")],
+                                     onTitle: "Lower Hand", onSymbol: "hand.raised.slash"),
+                       MeetingAction(title: "Captions", symbol: "captions.bubble",
+                                     steps: [CallControl(label: "Captions and translation"), CallControl(label: "Turn on captions")],
+                                     onWhen: CallControl(label: "Turn off live captions"),
+                                     offSteps: [CallControl(label: "Turn off live captions")]),
+                       MeetingAction(title: "Share Screen", symbol: "rectangle.inset.filled.and.person.filled",
+                                     // Safari words its prompt one way before Meet may record the screen and another after.
+                                     steps: [CallControl(label: "Share screen"), CallControl(oneOf: ["Share Screen", "Allow to Share Screen"])],
+                                     // While sharing, the button says so; its Stop is a button with a title only.
+                                     onWhen: CallControl(label: "You are presenting"),
+                                     offSteps: [CallControl(oneOf: ["Stop presenting", "Stop sharing"])],
+                                     onTitle: "Stop Sharing", onSymbol: "rectangle.badge.xmark", answersPrompt: true),
+                       MeetingAction(title: "React", symbol: "face.smiling",
+                                     steps: [CallControl(label: "Send a reaction", role: "AXCheckBox")], picksReaction: true),
+                       MeetingAction(title: "Leave", symbol: "phone.down.fill",
+                                     steps: [CallControl(label: "Leave call")], endsCall: true),
+                   ],
+                   // The switch, not the bar of emoji it opens, which has the same name.
+                   reactions: MeetingReactions(opener: CallControl(label: "Send a reaction", role: "AXCheckBox"),
+                                               standard: ["💖", "👍", "🎉", "👏", "😂", "😮", "😢", "🤔", "👎"])),
     ]
 
     static func matching(bundleID: String) -> MeetingApp? {
@@ -392,6 +467,41 @@ enum AXHelpers {
         for root in children(app) { search(root, depth: 0) }
         // Innermost first: a menu opened from inside a popover closes before the popover.
         for element in open.reversed() { AXUIElementPerformAction(element, kAXCancelAction as CFString) }
+    }
+
+    /// The first element under `root` that the control matches.
+    static func find(_ control: CallControl, under root: AXUIElement) -> AXUIElement? {
+        func search(_ element: AXUIElement, depth: Int) -> AXUIElement? {
+            if control.matches(element) { return element }
+            guard depth < 40 else { return nil }
+            for child in children(element) {
+                if let found = search(child, depth: depth + 1) { return found }
+            }
+            return nil
+        }
+        return search(root, depth: 0)
+    }
+
+    /// The labels of the buttons and switches in the web page a window shows, read in one pass.
+    /// Empty when the window shows no page the browser lets others read.
+    static func pageLabels(in window: AXUIElement) -> [String] {
+        var labels: [String] = []
+        let names = [kAXRoleAttribute, kAXDescriptionAttribute, kAXChildrenAttribute] as CFArray
+        func walk(_ element: AXUIElement, depth: Int, inPage: Bool) {
+            var values: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, names, [], &values) == .success,
+                  let list = values as? [Any], list.count == 3 else { return }
+            let role = list[0] as? String
+            if inPage, let role, ["AXButton", "AXCheckBox", "AXPopUpButton"].contains(role),
+               let label = list[1] as? String, !label.isEmpty {
+                labels.append(label)
+            }
+            guard depth < 40, role != "AXMenuBar" else { return }
+            let page = inPage || role == "AXWebArea"
+            for child in (list[2] as? [AXUIElement]) ?? [] { walk(child, depth: depth + 1, inPage: page) }
+        }
+        walk(window, depth: 0, inPage: false)
+        return labels
     }
 
     /// The first element in the app's windows (and their popovers) that the control matches.
@@ -657,17 +767,28 @@ final class MeetingTool: NotchTool {
             if call == nil && found.app.panelCamera != nil { Task { await ScreenCover.prepare() } }
             var next = Call(app: found.app, pid: found.pid, started: call?.app == found.app ? call!.started : Date())
             let state = Self.menuState(of: found.app, pid: found.pid)
-            next.muted = Self.settle(state.muted, &expectedMuted)
-            next.cameraOn = Self.settle(state.cameraOn ?? CameraUse.isAnyCameraRunning, &expectedCamera)
+            let stale = found.app.pressesInPlace && Self.pageIsStale(pid: found.pid)
+            if call?.app != found.app { unseen = [:] }
+            next.muted = Self.settle(seen("mute", state.muted, stale: stale), &expectedMuted)
+            next.cameraOn = Self.settle(seen("camera", state.cameraOn, stale: stale) ?? CameraUse.isAnyCameraRunning, &expectedCamera)
             if next != call { call = next }
+            // A call page is read once, rather than searched for each control.
+            let page = found.app.pressesInPlace && found.app.inBrowser ? Self.meetPage(pid: found.pid) : nil
+            func shows(_ control: CallControl) -> Bool {
+                if let page, let label = control.label { return page.labels.contains { $0.hasPrefix(label) } }
+                return AXHelpers.find(control, in: found.pid) != nil
+            }
             var active = Set<String>()
             for action in found.app.actions {
                 guard let onWhen = action.onWhen else { continue }
-                if let known = action.knownWhen, AXHelpers.find(known, in: found.pid) == nil {
+                if let known = action.knownWhen, !shows(known) {
                     // The app isn't showing whether it's on right now: keep what was known.
                     if activeActions.contains(action.id) { active.insert(action.id) }
-                } else if AXHelpers.find(onWhen, in: found.pid) != nil {
+                } else if shows(onWhen) {
                     active.insert(action.id)
+                }
+                if unseen[action.id] != nil, let on = seen(action.id, active.contains(action.id), stale: stale) {
+                    if on { active.insert(action.id) } else { active.remove(action.id) }
                 }
             }
             if let wanted = expectedActions {
@@ -688,6 +809,7 @@ final class MeetingTool: NotchTool {
             }
         } else {
             if call != nil { call = nil }
+            unseen = [:]
             timer?.invalidate()
             timer = nil
             if lookoutTimer == nil {
@@ -711,6 +833,31 @@ final class MeetingTool: NotchTool {
             if !activeActions.isEmpty { activeActions = [] }
         }
         updateActivity()
+    }
+
+    /// Presses the call page hasn't shown yet, with what it showed before each and when. A page
+    /// in the Dock or hidden keeps showing the old state until it's on screen again.
+    private var unseen: [String: (before: Bool, stale: Date)] = [:]
+
+    /// Notes a press made in the call page; a second press before the page shows the first
+    /// cancels it out.
+    private func noteUnseen(_ key: String, before: Bool?) {
+        guard let before else { return }
+        unseen[key] = unseen[key] == nil ? (before, Date()) : nil
+    }
+
+    /// What to show: the page's state, turned by a press it hasn't shown yet. Once the page
+    /// shows something new, or has been on screen for a few seconds since (it rebuilds what it
+    /// shows when it comes back), it's believed.
+    private func seen(_ key: String, _ actual: Bool?, stale: Bool) -> Bool? {
+        guard let press = unseen[key] else { return actual }
+        if stale { unseen[key]?.stale = Date() }
+        guard let actual else { return !press.before }
+        if actual != press.before || (!stale && Date().timeIntervalSince(press.stale) > 4) {
+            unseen[key] = nil
+            return actual
+        }
+        return !actual
     }
 
     /// The state to show: what the app says, unless a press is still on its way to it.
@@ -763,6 +910,15 @@ final class MeetingTool: NotchTool {
             if AXHelpers.menuItem(pid: pid, titles: [menu.stop]) != nil { cameraOn = true }
             else if AXHelpers.menuItem(pid: pid, titles: [menu.start]) != nil { cameraOn = false }
         }
+        if app.muteButtons != nil || app.cameraButtons != nil, app.inBrowser, let page = meetPage(pid: pid) {
+            func shows(_ label: String) -> Bool { page.labels.contains { $0.hasPrefix(label) } }
+            if let buttons = app.muteButtons {
+                if shows(buttons.unmute) { muted = true } else if shows(buttons.mute) { muted = false }
+            }
+            if let buttons = app.cameraButtons {
+                if shows(buttons.start) { cameraOn = false } else if shows(buttons.stop) { cameraOn = true }
+            }
+        }
         return (muted, cameraOn)
     }
 
@@ -796,22 +952,229 @@ final class MeetingTool: NotchTool {
         return nil
     }
 
-    static func meetWindow(pid: pid_t) -> AXUIElement? {
-        AXHelpers.windows(pid: pid).first { window in
+    static func meetWindow(pid: pid_t) -> AXUIElement? { meetPage(pid: pid)?.window }
+
+    /// The browser window showing a Google Meet call, and the labels of the buttons in its page.
+    /// Its title says Meet, and its page, when the browser lets it be read, shows Leave call: a
+    /// lobby or a call that's over isn't a call.
+    static func meetPage(pid: pid_t) -> (window: AXUIElement, labels: [String])? {
+        if let last = lastPage, last.pid == pid, Date().timeIntervalSince(last.at) < 0.1 { return last.page }
+        let sign = MeetingApp.catalogue.first { $0.inBrowser }?.inCallWhen?.label
+        var page: (window: AXUIElement, labels: [String])?
+        for window in AXHelpers.windows(pid: pid) {
             let title = AXHelpers.title(window) ?? ""
-            return title.hasPrefix("Meet") || title.contains("Google Meet")
+            guard title.hasPrefix("Meet") || title.contains("Google Meet") else { continue }
+            let labels = AXHelpers.pageLabels(in: window)
+            // A page that can't be read (another browser, or the screen locked): the title will do.
+            if labels.isEmpty || sign == nil || labels.contains(where: { $0.hasPrefix(sign!) }) {
+                page = (window, labels)
+                break
+            }
+        }
+        lastPage = (pid, Date(), page)
+        return page
+    }
+
+    private static var lastPage: (pid: pid_t, at: Date, page: (window: AXUIElement, labels: [String])?)?
+
+    /// Whether macOS has told the browser it may not record the screen ("Screen Recording access
+    /// for Google Meet is turned off"), in an alert offering to open System Settings.
+    static func needsPermission(pid: pid_t) -> Bool {
+        AXHelpers.windows(pid: pid).contains { window in
+            (AXHelpers.attribute(window, kAXSubroleAttribute) as? String) == "AXDialog" && !AXHelpers.isMinimized(window)
+                && AXHelpers.find(CallControl(menuItem: "Open System Settings"), under: window) != nil
         }
     }
 
+    /// Whether the browser shows a prompt of its own (Safari's "Allow to Share Screen").
+    static func promptIsOpen(pid: pid_t) -> Bool {
+        // A window in the Dock calls itself a dialog too.
+        AXHelpers.windows(pid: pid).contains {
+            (AXHelpers.attribute($0, kAXSubroleAttribute) as? String) == "AXDialog" && !AXHelpers.isMinimized($0)
+        }
+    }
+
+    /// Whether the call page can't show changes right now: a page whose window is in the Dock
+    /// or whose app is hidden keeps showing what it showed before, though its buttons still work.
+    static func pageIsStale(pid: pid_t) -> Bool {
+        if NSRunningApplication(processIdentifier: pid)?.isHidden == true { return true }
+        return meetWindow(pid: pid).map(AXHelpers.isMinimized) ?? false
+    }
+
+    /// Presses the steps in the call page where its window is, without bringing it forward.
+    /// A page in the Dock or hidden still takes presses, but shows nothing new until it's on
+    /// screen. Meet keeps a menu's items in its page once the menu has been opened, so the last
+    /// step is pressed straight away when it's there. When it isn't, the window comes out for a
+    /// moment, behind your windows and under a still picture of the screen, and goes back.
+    /// `until` is what to wait for before it goes back.
+    /// The OK of Google Meet's own "Meet needs permission to screen share", shown when macOS's
+    /// picker closes with nothing picked; the call's buttons are hidden until it's pressed.
+    static func shareRefusal(pid: pid_t) -> AXUIElement? {
+        // While it's up, the page has no call buttons: the whole page is read only then.
+        guard let window = meetWindow(pid: pid), AXHelpers.pageLabels(in: window).count < 3 else { return nil }
+        var refused = false
+        var ok: AXUIElement?
+        func walk(_ element: AXUIElement, depth: Int) {
+            let role = AXHelpers.attribute(element, kAXRoleAttribute) as? String
+            if role == "AXStaticText" {
+                let text = [kAXValueAttribute, kAXDescriptionAttribute].compactMap { AXHelpers.attribute(element, $0) as? String }.joined()
+                if text.contains("permission to screen share") { refused = true }
+            }
+            if role == "AXButton", ok == nil, AXHelpers.title(element) == "OK" { ok = element }
+            guard depth < 40 else { return }
+            for child in AXHelpers.children(element) { walk(child, depth: depth + 1) }
+        }
+        walk(window, depth: 0)
+        return refused ? ok : nil
+    }
+
+    /// A control in a prompt of the browser's own (Safari's "Share Screen"), in a window of its own.
+    static func inPrompt(_ control: CallControl, pid: pid_t) -> AXUIElement? {
+        for dialog in AXHelpers.windows(pid: pid) where (AXHelpers.attribute(dialog, kAXSubroleAttribute) as? String) == "AXDialog"
+            && !AXHelpers.isMinimized(dialog) {
+            if let found = AXHelpers.find(control, under: dialog) { return found }
+        }
+        return nil
+    }
+
+    static func pressInPlace(_ steps: [CallControl], pid: pid_t, until done: CallControl? = nil, inPage: Bool = true,
+                             closingAfter: Bool = false) async -> Bool {
+        guard AXIsProcessTrusted(), let first = meetWindow(pid: pid), let last = steps.last,
+              let running = NSRunningApplication(processIdentifier: pid) else { return false }
+        // Looked up afresh each time: the window's element can change on its way to the Dock and back.
+        var window: AXUIElement { lastPage = nil; return meetWindow(pid: pid) ?? first }
+        func inPrompt(_ control: CallControl) -> AXUIElement? { Self.inPrompt(control, pid: pid) }
+        func find(_ control: CallControl) -> AXUIElement? {
+            AXHelpers.find(control, under: window) ?? inPrompt(control)
+        }
+        // A step after the first that answers the browser's own prompt is only looked for there:
+        // searching a busy call page as well can take most of a second each time.
+        func find(step index: Int) -> AXUIElement? {
+            !inPage && index > 0 ? inPrompt(steps[index]) : find(steps[index])
+        }
+        let minimised = AXHelpers.isMinimized(first)
+        let hidden = running.isHidden
+        // Later steps in a prompt of the browser's own don't need the page on screen.
+        let showing = inPage && steps.count > 1 && (minimised || hidden) && (debugBringOut || find(last) == nil)
+        let front = NSWorkspace.shared.frontmostApplication
+        var cover: ScreenCover?
+        if showing {
+            cover = await ScreenCover.show(over: NSScreen.screens.first.map { CGRect(origin: .zero, size: $0.frame.size) } ?? .zero)
+            if hidden { running.unhide() }
+            if minimised { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+            // Out of the Dock takes about 0.6 s; the page catches up as it lands.
+            for _ in 0..<50 where AXHelpers.isMinimized(window) || running.isHidden {
+                try? await Task.sleep(nanoseconds: 30_000_000)
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        var pressed = true
+        var opened = false
+        for (index, step) in steps.enumerated() {
+            // The next step already there (a menu Meet keeps in its page): go straight to it.
+            if index + 1 < steps.count, !(showing && debugBringOut && index == 0), find(step: index + 1) != nil { continue }
+            let looking = Date()
+            var element = find(step: index)
+            // A prompt can take a few seconds to come up on a busy Mac.
+            let deadline = looking.addingTimeInterval(index == 0 ? 0.3 : inPage ? 2 : 6)
+            while element == nil && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 30_000_000)
+                element = find(step: index)
+            }
+            guard let element, AXHelpers.perform(step, on: element) else {
+                meetingLog.info("step \(index + 1) of \(steps.count) not found or not pressed after \(Date().timeIntervalSince(looking), format: .fixed(precision: 2)) s")
+                pressed = false
+                break
+            }
+            meetingLog.info("step \(index + 1) of \(steps.count) pressed after \(Date().timeIntervalSince(looking), format: .fixed(precision: 2)) s")
+            if index == 0 && steps.count > 1 { opened = true }
+        }
+        // What the first step opened (Meet's bar of reactions) is closed again, as it was.
+        if pressed, closingAfter, opened, let opener = find(step: 0) {
+            AXHelpers.perform(steps[0], on: opener)
+        }
+        if showing {
+            if pressed, let done {
+                for _ in 0..<50 where find(done) == nil { try? await Task.sleep(nanoseconds: 30_000_000) }
+            }
+            // Back as it was. The trip to the Dock takes about 0.6 s; asked again if it didn't go.
+            for attempt in 0..<70 {
+                if (!minimised || AXHelpers.isMinimized(window)) && (!hidden || running.isHidden) { break }
+                if attempt % 35 == 0 {
+                    if minimised { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) }
+                    if hidden { running.hide() }
+                }
+                try? await Task.sleep(nanoseconds: 30_000_000)
+            }
+            // The window coming out can bring its app forward: your app goes back in front.
+            if let front, front.processIdentifier != pid {
+                for _ in 0..<3 where NSWorkspace.shared.frontmostApplication?.processIdentifier != front.processIdentifier {
+                    activate(front.processIdentifier)
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            cover?.removeNow()
+        }
+        return pressed
+    }
+
+    /// Testing: brings the window out for a menu even when its items are in the page already,
+    /// as they aren't before the menu has been opened in a call.
+    static var debugBringOut = false
+
     // MARK: Controls
+
+    // MARK: Reactions
+
+    /// The emoji the call offers, in its order: those in its page once its bar of reactions has
+    /// been opened in the call (Meet keeps them there after), else the app's usual set.
+    func reactionChoices() -> [String] {
+        guard let call, let reactions = call.app.reactions else { return [] }
+        var seen = Set<String>()
+        let shown = (Self.meetPage(pid: call.pid)?.labels ?? []).compactMap(Self.reactionEmoji).filter { seen.insert($0).inserted }
+        return shown.count >= 3 ? shown : reactions.standard
+    }
+
+    /// The emoji a button's label starts with, when it's a reaction's.
+    static func reactionEmoji(_ label: String) -> String? {
+        guard let first = label.first, let scalar = first.unicodeScalars.first,
+              scalar.properties.isEmojiPresentation || (scalar.properties.isEmoji && first.unicodeScalars.count > 1) else { return nil }
+        return String(first)
+    }
+
+    /// Sends a reaction in the call page, wherever its window is, without bringing it forward;
+    /// the bar of reactions is closed again if it was opened for it.
+    func react(_ emoji: String) {
+        guard let call, let reactions = call.app.reactions else { return }
+        lastReaction = nil
+        Task {
+            self.lastRoute = "page"
+            let sent = await Self.pressInPlace([reactions.opener, CallControl(emoji: emoji)], pid: call.pid, closingAfter: true)
+            meetingLog.info("reaction \(sent ? "sent" : "not sent", privacy: .public)")
+            self.lastReaction = sent
+        }
+    }
+
+    /// Whether the last reaction was sent, once it's done.
+    private(set) var lastReaction: Bool?
 
     func toggleMute() {
         guard let call else { return }
-        if let menu = call.app.muteMenu,
+        if let buttons = call.app.muteButtons, let page = Self.meetPage(pid: call.pid),
+           let element = AXHelpers.find(CallControl(label: buttons.mute), under: page.window)
+               ?? AXHelpers.find(CallControl(label: buttons.unmute), under: page.window) {
+            // Pressed in the page, wherever its window is.
+            let wasMuted = (AXHelpers.attribute(element, kAXDescriptionAttribute) as? String)?.hasPrefix(buttons.unmute)
+            guard AXUIElementPerformAction(element, kAXPressAction as CFString) == .success else { return }
+            lastRoute = "page"
+            noteUnseen("mute", before: wasMuted)
+        } else if let menu = call.app.muteMenu,
            let item = AXHelpers.menuItem(pid: call.pid, titles: [menu.mute, menu.unmute]),
            AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
             // Pressed in the menu, wherever the app's window is.
         } else if let combo = call.app.mute {
+            lastRoute = "keys"
             Task { await Self.send(combo, to: call.pid, window: call.app.inBrowser ? Self.meetWindow(pid: call.pid) : nil) }
         } else {
             return
@@ -821,7 +1184,14 @@ final class MeetingTool: NotchTool {
 
     func toggleCamera() {
         guard let call else { return }
-        if let menu = call.app.cameraMenu,
+        if let buttons = call.app.cameraButtons, let page = Self.meetPage(pid: call.pid),
+           let element = AXHelpers.find(CallControl(label: buttons.stop), under: page.window)
+               ?? AXHelpers.find(CallControl(label: buttons.start), under: page.window) {
+            let wasOn = (AXHelpers.attribute(element, kAXDescriptionAttribute) as? String)?.hasPrefix(buttons.stop)
+            guard AXUIElementPerformAction(element, kAXPressAction as CFString) == .success else { return }
+            lastRoute = "page"
+            noteUnseen("camera", before: wasOn)
+        } else if let menu = call.app.cameraMenu,
            let item = AXHelpers.menuItem(pid: call.pid, titles: [menu.start, menu.stop]) {
             AXUIElementPerformAction(item, kAXPressAction as CFString)
         } else if let control = call.app.cameraSwitch {
@@ -831,6 +1201,7 @@ final class MeetingTool: NotchTool {
                 await Self.press([control], in: call.pid, reveal: call.app.revealControls, returnFocus: true)
             }
         } else if let combo = call.app.camera {
+            lastRoute = "keys"
             Task { await Self.send(combo, to: call.pid, window: call.app.inBrowser ? Self.meetWindow(pid: call.pid) : nil) }
         } else {
             return
@@ -842,7 +1213,8 @@ final class MeetingTool: NotchTool {
     /// where the button is there, else in the call app's own window. Something
     /// that's on, like captions, is turned off instead, without leaving the app in front.
     func perform(_ action: MeetingAction) {
-        guard let call else { return }
+        // React only opens the emoji in the notch; sending one is `react`.
+        guard let call, !action.picksReaction else { return }
         if let size = action.sheetSize {
             Task { await presentSheet(action, size: size, call: call) }
             return
@@ -852,10 +1224,105 @@ final class MeetingTool: NotchTool {
         if action.onWhen != nil {
             var next = activeActions
             if turningOff { next.remove(action.id) } else { next.insert(action.id) }
-            // A share takes a moment longer: FaceTime asks macOS's picker first.
-            expectedActions = (next, Date().addingTimeInterval(sharing ? 5 : 3))
+            // A share takes a moment longer: macOS's picker comes first.
+            expectedActions = (next, Date().addingTimeInterval(sharing || (action.answersPrompt && !turningOff) ? 5 : 3))
             activeActions = next
             expect()
+        }
+        if call.app.pressesInPlace && !action.opensSharingPicker {
+            let steps = turningOff ? action.offSteps : action.steps
+            let wasOn = action.onWhen.map { onWhen in
+                Self.meetPage(pid: call.pid)?.labels.contains { $0.hasPrefix(onWhen.label ?? "\u{0}") } ?? false
+            }
+            let prompting = action.answersPrompt && !turningOff
+            Task {
+                self.lastRoute = "page"
+                let front = NSWorkspace.shared.frontmostApplication
+                // The browser's prompt opens in the middle of the screen and brings the browser
+                // forward: it's answered under a picture of the screen, and your app comes back.
+                // A slow prompt and picker can take a few seconds between them.
+                let cover = prompting
+                    ? await ScreenCover.show(over: NSScreen.screens.first.map { CGRect(origin: .zero, size: $0.frame.size) } ?? .zero, atMost: 8)
+                    : nil
+                let began = Date()
+                meetingLog.info("\(action.title, privacy: .public)\(turningOff ? " off" : "", privacy: .public): front \(front?.bundleIdentifier ?? "-", privacy: .public), cover \(cover != nil)")
+                var pressed = await Self.pressInPlace(steps, pid: call.pid, until: turningOff ? nil : action.onWhen, inPage: !prompting)
+                meetingLog.info("steps \(pressed ? "pressed" : "failed", privacy: .public) after \(Date().timeIntervalSince(began), format: .fixed(precision: 2)) s")
+                if prompting {
+                    // After the browser's prompt, macOS's own sharing picker opens, where the
+                    // whole screen is picked, or macOS says the browser may not record the screen.
+                    var shared = false
+                    if pressed {
+                        var deadline = Date().addingTimeInterval(5)
+                        var pressedAt = Date()
+                        var sawPicker = false
+                        while Date() < deadline, !Self.needsPermission(pid: call.pid) {
+                            if SharingPicker.window() != nil {
+                                sawPicker = true
+                                meetingLog.info("macOS's picker open after \(Date().timeIntervalSince(began), format: .fixed(precision: 2)) s")
+                                shared = await SharingPicker.shareEntireScreen()
+                                meetingLog.info("picker \(shared ? "took the whole screen" : "didn't take it", privacy: .public) after \(Date().timeIntervalSince(began), format: .fixed(precision: 2)) s")
+                                break
+                            }
+                            if let onWhen = action.onWhen, Self.meetPage(pid: call.pid)?.labels.contains(where: { $0.hasPrefix(onWhen.label ?? "\u{0}") }) == true {
+                                shared = true
+                                break
+                            }
+                            // Safari's prompt can miss a press that comes as it appears, most of
+                            // all with your app in front: pressed again while it's still up.
+                            if let answer = action.steps.last, Date().timeIntervalSince(pressedAt) > 0.5,
+                               let button = Self.inPrompt(answer, pid: call.pid) {
+                                AXHelpers.perform(answer, on: button)
+                                pressedAt = Date()
+                                deadline = min(began.addingTimeInterval(6.5), max(deadline, pressedAt.addingTimeInterval(3)))
+                                meetingLog.info("Safari's prompt pressed again after \(Date().timeIntervalSince(began), format: .fixed(precision: 2)) s")
+                            }
+                            try? await Task.sleep(nanoseconds: 30_000_000)
+                        }
+                        // A picker that wouldn't take the choice is closed, sharing nothing.
+                        if !shared, let picker = SharingPicker.window(), let cancel = SharingPicker.cancelButton(in: picker) {
+                            AXUIElementPerformAction(cancel, kAXPressAction as CFString)
+                        }
+                        // Meet then says it needs permission, hiding the call's buttons: closed.
+                        if !shared && sawPicker {
+                            for _ in 0..<20 {
+                                if let ok = Self.shareRefusal(pid: call.pid) {
+                                    AXUIElementPerformAction(ok, kAXPressAction as CFString)
+                                    meetingLog.info("Meet's message about permission closed")
+                                    break
+                                }
+                                try? await Task.sleep(nanoseconds: 100_000_000)
+                            }
+                        }
+                    }
+                    meetingLog.info("share \(shared ? "on" : "not on", privacy: .public), permission alert \(Self.needsPermission(pid: call.pid)), front \(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-", privacy: .public)")
+                    if Self.needsPermission(pid: call.pid) {
+                        // macOS won't let the browser record the screen: its message is left in
+                        // front for you to read, and nothing is shared.
+                        cover?.removeNow()
+                    } else {
+                        if shared { await cover?.remove() } else { cover?.removeNow() }
+                        // The prompt brings the browser forward, and the picker leaves Control
+                        // Centre in front: your app goes back in front.
+                        if let front, front.processIdentifier != call.pid {
+                            for _ in 0..<3 where NSWorkspace.shared.frontmostApplication?.processIdentifier != front.processIdentifier {
+                                Self.activate(front.processIdentifier)
+                                try? await Task.sleep(nanoseconds: 120_000_000)
+                            }
+                        }
+                        await CallPanel.giveFocusBack(to: front)
+                    }
+                    pressed = shared
+                }
+                // One press in a page that may not show it yet; more than one brought it on screen.
+                if pressed, steps.count == 1, action.onWhen != nil { self.noteUnseen(action.id, before: wasOn) }
+                if !pressed, action.onWhen != nil {
+                    self.expectedActions = nil
+                    if turningOff { self.activeActions.insert(action.id) } else { self.activeActions.remove(action.id) }
+                }
+                if action.endsCall { self.refresh() }
+            }
+            return
         }
         Task {
             var pressed: Bool
@@ -1230,12 +1697,12 @@ private struct MeetingSettings: View {
     var body: some View {
         Toggle("Click the notch during a call to mute or unmute", isOn: $settings.meetingClickToMute)
         Toggle(isOn: $settings.meetingCoverPanel) {
-            Text("Hide macOS's call panel while the buttons use it")
-            Text("FaceTime's buttons work through the camera in the menu bar, whose panel opens for a moment. A still picture of the screen covers it meanwhile. Needs Screen & System Audio Recording.")
+            Text("Hide what the buttons open for a moment")
+            Text("FaceTime's buttons work through the camera in the menu bar, whose panel opens for a moment, and Google Meet's window comes out of the Dock for a moment the first time captions are turned on in a call. A still picture of the screen covers them meanwhile. Needs Screen & System Audio Recording.")
         }
         LabeledContent("Mute or unmute") { ShortcutRecorder(actionID: "meeting.mute") }
         LabeledContent("Camera on or off") { ShortcutRecorder(actionID: "meeting.camera") }
-        Text("The buttons use each app's own menus, shortcuts and call controls, so they follow the app's settings. For FaceTime, the camera, Add People, Desk View and Share Screen use macOS's Audio and Video Controls in the menu bar, so FaceTime can stay in the Dock or behind your windows; Add People comes up on its own in the middle of the screen. That panel opens for a moment, hidden under a still picture of the screen when the switch above is on. Share Screen shares your whole screen straight away and turns into Stop Sharing. Captions and End need FaceTime's own controls, which show only under the pointer, so the pointer visits its window for a moment and comes straight back. Google Meet's tab must be the one showing in its browser window.")
+        Text("The buttons use each app's own menus, shortcuts and call controls, so they follow the app's settings. For FaceTime, the camera, Add People, Desk View and Share Screen use macOS's Audio and Video Controls in the menu bar, so FaceTime can stay in the Dock or behind your windows; Add People comes up on its own in the middle of the screen. That panel opens for a moment, hidden under a still picture of the screen when the switch above is on. Share Screen shares your whole screen straight away and turns into Stop Sharing. Captions and End need FaceTime's own controls, which show only under the pointer, so the pointer visits its window for a moment and comes straight back. In Safari, Google Meet's buttons are pressed in its page wherever its window is, Share Screen shares your whole screen straight away once Google Meet may record the screen (Screen & System Audio Recording), and React sends the emoji you pick without bringing Meet forward; in other browsers, Meet's tab must be the one showing in its window.")
             .font(.caption)
             .foregroundStyle(.secondary)
     }
