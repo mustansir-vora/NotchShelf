@@ -9,7 +9,8 @@ import ApplicationServices
 /// photographs the open notch just after each press; NOTCHSHELF_MEETING_WINDOWS presses
 /// mute and camera with the call window behind another app, minimised and hidden;
 /// NOTCHSHELF_MEETING_ACTION=<button title> presses just that button and closes what opened;
-/// NOTCHSHELF_MEETING_LOOKOUT makes the running tool miss the call once and checks it finds
+/// NOTCHSHELF_MEETING_COVER opens and closes macOS's call panel under the cover, pressing nothing
+/// in it, and checks the cover hides it; NOTCHSHELF_MEETING_LOOKOUT makes the running tool miss the call once and checks it finds
 /// it again by itself; NOTCHSHELF_MEETING_ADDCENTRE presses Add People with the call window in the Dock, behind
 /// and hidden, checking its sheet comes up on its own in the middle of the screen and the window
 /// goes back afterwards; NOTCHSHELF_MEETING_FRAME=x,y,w,h puts the call window at that place;
@@ -129,6 +130,10 @@ extension SelfTest {
                         abs($0.minX - wanted.minX) <= 3 && abs($0.minY - wanted.minY) <= 3 && abs($0.width - wanted.width) <= 3 && abs($0.height - wanted.height) <= 3
                     } ?? false, "\(AXHelpers.frame(window).map { "\($0)" } ?? "-")")
                 }
+            }
+            if env["NOTCHSHELF_MEETING_COVER"] != nil {
+                await coverChecks(app)
+                continue
             }
             if env["NOTCHSHELF_MEETING_LOOKOUT"] != nil {
                 await lookoutChecks(app, tool: tool)
@@ -431,6 +436,161 @@ extension SelfTest {
         for _ in 0..<50 where CallPanel.panelIsOpen() { await pause(0.02) }
         await CallPanel.giveFocusBack(to: front)
         return value.map { $0 == 1 }
+    }
+
+    /// What's on screen every 10 ms, read on a background queue: Control Centre's panels and
+    /// pickers, and NotchShelf's cover.
+    final class ScreenWatch: @unchecked Sendable {
+        struct Sample {
+            let at: TimeInterval
+            let panels: [CGRect]
+            let panelLayer: Int?
+            let cover: CGRect?
+            let coverLayer: Int?
+        }
+        private let lock = NSLock()
+        private var list: [Sample] = []
+        private let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
+        private let started = Date()
+
+        init(centre: pid_t, coverLayer: Int) {
+            let own = getpid()
+            timer.schedule(deadline: .now(), repeating: .milliseconds(10))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+                var panels: [CGRect] = []
+                var panelLayer: Int?
+                var cover: CGRect?
+                var foundLayer: Int?
+                for info in windows {
+                    guard let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                          let rect = CGRect(dictionaryRepresentation: bounds),
+                          (info[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { continue }
+                    let pid = info[kCGWindowOwnerPID as String] as? pid_t
+                    let layer = info[kCGWindowLayer as String] as? Int ?? 0
+                    if pid == centre && rect.height > 40 {
+                        panels.append(rect)
+                        panelLayer = max(panelLayer ?? layer, layer)
+                    } else if pid == own && layer == coverLayer {
+                        cover = rect
+                        foundLayer = layer
+                    }
+                }
+                let sample = Sample(at: Date().timeIntervalSince(self.started), panels: panels, panelLayer: panelLayer,
+                                    cover: cover, coverLayer: foundLayer)
+                self.lock.lock(); self.list.append(sample); self.lock.unlock()
+            }
+            timer.resume()
+        }
+
+        func stop() -> [Sample] {
+            timer.cancel()
+            lock.lock(); defer { lock.unlock() }
+            return list
+        }
+    }
+
+    /// Opens macOS's call panel with the cover on, pressing nothing in it, and checks from what's
+    /// on screen every 10 ms that the cover is up before the panel shows, hides all of it and the
+    /// menu bar item, and goes once the panel has gone. Also checks the cover looks the same as
+    /// what it covers. Nothing in the call changes.
+    private static func coverChecks(_ app: MeetingApp) async {
+        guard app.panelCamera != nil else { return skip("\(app.name): the call panel cover", "this app's buttons don't use macOS's call panel") }
+        guard CGPreflightScreenCaptureAccess() else { return report("NotchShelf may take screen pictures (Screen & System Audio Recording)", false) }
+        report("NotchShelf may take screen pictures (Screen & System Audio Recording)", true)
+        guard AppSettings.shared.meetingCoverPanel else { return report("Hiding the call panel is switched on", false) }
+        guard let centre = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter").first,
+              let extra = CallPanel.menuExtra(), let extraFrame = AXHelpers.frame(extra) else {
+            return report("macOS's call panel is in the menu bar", false)
+        }
+        let notch = NSApp.windows.first { $0 is NotchPanel }.map { ScreenGeometry.cg(fromCocoa: $0.frame) }
+        let started = Date()
+        await ScreenCover.prepare()
+        note("getting ready to take pictures", String(format: "%.2f s", Date().timeIntervalSince(started)))
+        let shapeKey = "meetingCallPanelShape"
+        let savedShape = UserDefaults.standard.array(forKey: shapeKey)
+        for (index, run) in ["before the panel's place is known", "with the panel's place known", "a second time"].enumerated() {
+            if index == 0 { UserDefaults.standard.removeObject(forKey: shapeKey) }
+            let area = CallPanel.coverArea(extra: extraFrame)
+            let watch = ScreenWatch(centre: centre.processIdentifier, coverLayer: ScreenCover.level.rawValue)
+            let begun = Date()
+            let opened = await CallPanel.peek(cover: true)
+            let took = Date().timeIntervalSince(begun)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            let samples = watch.stop()
+            report("cover \(run): the panel opened and closed", opened && !CallPanel.panelIsOpen(), String(format: "in %.2f s, picture %.0f ms", took, ScreenCover.lastCaptureTime * 1000))
+            let withPanel = samples.filter { !$0.panels.isEmpty }
+            guard let first = withPanel.first, let last = withPanel.last else {
+                report("cover \(run): the panel was seen on screen", false)
+                continue
+            }
+            let panelArea = withPanel.flatMap(\.panels).dropFirst().reduce(withPanel[0].panels[0]) { $0.union($1) }
+            note("cover \(run)", "panel \(panelArea) at layer \(first.panelLayer ?? -1), on screen \(String(format: "%.2f–%.2f s", first.at, last.at)); cover area \(area)")
+            let uncovered = withPanel.filter { sample in
+                guard let cover = sample.cover else { return true }
+                let screen = CGRect(origin: .zero, size: NSScreen.screens.first?.frame.size ?? .zero)
+                return sample.panels.contains { !cover.insetBy(dx: -1, dy: -1).contains($0.intersection(screen)) }
+            }
+            report("cover \(run): the panel is covered all the time it's on screen", uncovered.isEmpty,
+                   uncovered.isEmpty ? "\(withPanel.count) samples" : "uncovered in \(uncovered.count) of \(withPanel.count) samples, first at \(String(format: "%.2f s", uncovered[0].at))")
+            let coverFirst = samples.first { $0.cover != nil }
+            report("cover \(run): the cover is up before the panel shows", (coverFirst?.at ?? 99) < first.at,
+                   coverFirst.map { String(format: "cover %.3f s, panel %.3f s", $0.at, first.at) } ?? "no cover seen")
+            report("cover \(run): the cover is above the panel", (first.coverLayer ?? 0) > (first.panelLayer ?? 0) || withPanel.contains { ($0.coverLayer ?? 0) > ($0.panelLayer ?? 0) })
+            report("cover \(run): the menu bar item is covered", area.contains(extraFrame))
+            let coverLast = samples.last { $0.cover != nil }
+            let lingered = (coverLast?.at ?? 0) - last.at
+            report("cover \(run): the cover goes once the panel has gone", samples.last?.cover == nil && lingered < 0.25,
+                   String(format: "%.2f s after the panel", lingered))
+            if let notch { note("cover \(run): overlaps the notch window", area.intersects(notch) ? "yes" : "no") }
+            try? await Task.sleep(nanoseconds: 800_000_000)
+        }
+        if savedShape == nil { note("the panel's place", "\(UserDefaults.standard.array(forKey: shapeKey) ?? [])") }
+        // The picture looks the same as the screen: covered and not covered, as a picture of the screen sees it.
+        for (name, area) in [("the panel's area", CallPanel.coverArea(extra: extraFrame)),
+                             ("the whole screen", CGRect(origin: .zero, size: NSScreen.screens.first?.frame.size ?? .zero))] {
+            ScreenCover.debugCapturable = true
+            let cover = await ScreenCover.show(over: area)
+            ScreenCover.debugCapturable = false
+            guard let cover else {
+                report("a cover over \(name) can be put up", false)
+                continue
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            let seen = await ScreenCover.picture(of: cover.area, cover: cover)
+            let notchAbove = NSApp.windows.first { $0 is NotchPanel }.map { $0.level.rawValue > ScreenCover.level.rawValue } ?? false
+            cover.removeNow()
+            let difference = seen.map { pixelDifference(cover.image, $0) }
+            report("the cover over \(name) looks the same as the screen", (difference ?? 1) < 0.01,
+                   difference.map { String(format: "%.2f%% of pixels differ", $0 * 100) } ?? "no picture")
+            report("the notch stays live above the cover over \(name), and goes back after",
+                   notchAbove && (NSApp.windows.first { $0 is NotchPanel }?.level.rawValue ?? 0) == NSWindow.Level.mainMenu.rawValue + 3)
+        }
+    }
+
+    private static func note(_ name: String, _ detail: String) { print("SELFTEST NOTE \(name): \(detail)") }
+
+    /// The share of pixels that differ by more than a few levels in any channel.
+    private static func pixelDifference(_ a: CGImage, _ b: CGImage) -> Double {
+        guard a.width == b.width, a.height == b.height else { return 1 }
+        func pixels(_ image: CGImage) -> [UInt8] {
+            var data = [UInt8](repeating: 0, count: image.width * image.height * 4)
+            let space = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+            data.withUnsafeMutableBytes { buffer in
+                let context = CGContext(data: buffer.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8,
+                                        bytesPerRow: image.width * 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                context?.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            }
+            return data
+        }
+        let first = pixels(a), second = pixels(b)
+        var differ = 0
+        for index in stride(from: 0, to: first.count, by: 4) {
+            if abs(Int(first[index]) - Int(second[index])) > 3 || abs(Int(first[index + 1]) - Int(second[index + 1])) > 3
+                || abs(Int(first[index + 2]) - Int(second[index + 2])) > 3 { differ += 1 }
+        }
+        return Double(differ) / Double(first.count / 4)
     }
 
     /// A call that began without Core Audio saying so is still found: the running tool is made

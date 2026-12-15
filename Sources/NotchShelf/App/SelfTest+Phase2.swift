@@ -788,6 +788,13 @@ extension SelfTest {
                        && share.knownWhen != nil)
             let faceTime = MeetingApp.catalogue.first { $0.name == "FaceTime" }
             let throughPanel = faceTime?.actions.filter { $0.panelControl != nil }.map(\.title) ?? []
+            report("macOS's call panel is hidden under a picture of the screen unless switched off",
+                   AppSettings.shared.meetingCoverPanel == ((UserDefaults.standard.object(forKey: "meetingCoverPanel") as? Bool) ?? true)
+                       && ToolCenter.shared.meeting.permissions.contains(.screenRecording) == AppSettings.shared.meetingCoverPanel)
+            let extra = CGRect(x: 1200, y: 6, width: 30, height: 24)
+            let area = CallPanel.coverArea(extra: extra)
+            report("the cover takes in the menu bar item and the panel below it",
+                   area.contains(extra) && area.minY <= 0 && area.height > 400, "\(area)")
             report("FaceTime's Add People opens on its own in the middle of the screen",
                    faceTime?.actions.first { $0.title == "Add People" }?.sheetSize != nil)
             report("FaceTime's camera, Add People, Desk View and Share Screen go through macOS's call panel",

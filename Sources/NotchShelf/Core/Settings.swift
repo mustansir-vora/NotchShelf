@@ -195,6 +195,8 @@ final class AppSettings: ObservableObject {
     @Pref("dictationCopyOnly") var dictationCopyOnly = false
     @Pref("dictationShowText") var dictationShowText = true
     @Pref("meetingClickToMute") var meetingClickToMute = false
+    /// Covers macOS's call panel with a still picture of the screen while the buttons use it.
+    @Pref("meetingCoverPanel") var meetingCoverPanel = true
 
     // Convert
     /// Use Pages, Keynote and Numbers for Office files when they're installed.
