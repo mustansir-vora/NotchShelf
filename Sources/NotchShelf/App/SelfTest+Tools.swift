@@ -414,6 +414,12 @@ extension SelfTest {
 
         agents.home = home
         agents.flashDuration = 1
+        // A real call in progress would outrank the agent here; the meeting tool comes back
+        // with the rest of the switched-on tools at the end.
+        if settings.enabledTools.contains(center.meeting.id) {
+            settings.enabledTools.removeAll { $0 == center.meeting.id }
+            center.sync()
+        }
         if !settings.enabledTools.contains(agents.id) { center.setEnabled(agents, true) }
         for _ in 0..<30 where LocalServer.shared.port == nil { await wait(0.1) }
         report("switching coding agents on starts the local server", agents.isRunning && LocalServer.shared.isRunning)

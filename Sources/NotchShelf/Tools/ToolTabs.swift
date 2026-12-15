@@ -505,11 +505,11 @@ enum DictationLanguages {
 
 struct MeetingTabView: View {
     @ObservedObject var tool: MeetingTool
-    @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var shortcuts = ShortcutCenter.shared
 
     var body: some View {
         let _ = shortcuts.revision
+        // The call takes the whole tab; its options are in Settings › Tools.
         HStack(spacing: 12) {
             WidgetCard {
                 if let call = tool.call {
@@ -526,17 +526,28 @@ struct MeetingTabView: View {
                             }
                             Spacer(minLength: 0)
                         }
+                        let compact = !call.app.actions.isEmpty
                         HStack(spacing: 8) {
                             NotchBigButton(symbol: call.muted == true ? "mic.slash.fill" : "mic.fill",
                                            title: call.muted == true ? "Unmute" : call.muted == false ? "Mute" : "Mute or unmute",
-                                           detail: key("meeting.mute") ?? call.app.mute?.display,
-                                           tint: call.muted == true ? .red : .white, height: 64,
-                                           enabled: call.app.mute != nil || call.app.muteMenu != nil, action: tool.toggleMute)
+                                           detail: compact ? nil : key("meeting.mute") ?? call.app.mute?.display,
+                                           tint: call.muted == true ? .red : .white, height: compact ? 56 : 64,
+                                           enabled: call.app.canMute, action: tool.toggleMute)
                             NotchBigButton(symbol: call.cameraOn == false ? "video.slash.fill" : "video.fill",
                                            title: call.cameraOn == false ? "Start video" : call.cameraOn == true ? "Stop video" : "Camera",
-                                           detail: key("meeting.camera") ?? call.app.camera?.display,
-                                           tint: call.cameraOn == false ? .red : .white, height: 64,
-                                           enabled: call.app.camera != nil || call.app.cameraMenu != nil, action: tool.toggleCamera)
+                                           detail: compact ? nil : key("meeting.camera") ?? call.app.camera?.display,
+                                           tint: call.cameraOn == false ? .red : .white, height: compact ? 56 : 64,
+                                           enabled: call.app.canSwitchCamera, action: tool.toggleCamera)
+                        }
+                        // More of what the call app offers: adding people, sharing the screen…
+                        if compact {
+                            HStack(spacing: 6) {
+                                ForEach(call.app.actions) { action in
+                                    MeetingActionButton(action: action, isOn: tool.activeActions.contains(action.id)) {
+                                        tool.perform(action)
+                                    }
+                                }
+                            }
                         }
                         Spacer(minLength: 0)
                     }
@@ -563,24 +574,47 @@ struct MeetingTabView: View {
                     }
                 }
             }
-            WidgetCard {
-                VStack(alignment: .leading, spacing: 7) {
-                    ToolTileHeader(symbol: "slider.horizontal.3", title: "Options")
-                    NotchToggle(title: "Click the notch to mute", isOn: $settings.meetingClickToMute,
-                                help: "During a call, a click on the closed notch mutes or unmutes instead of opening it")
-                    Text("The buttons press each app's own shortcut. For Google Meet, its tab must be showing in the browser.")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.5))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    SettingsLink(title: "Mute and camera shortcuts in Settings")
-                }
-            }
-            .frame(width: 230)
         }
     }
 
     private func key(_ id: String) -> String? { shortcuts.shortcut(for: id)?.display }
+}
+
+/// A small button for something more the call app offers. Ending the call is red.
+struct MeetingActionButton: View {
+    let action: MeetingAction
+    /// For something that stays on, like captions: lit while it's on.
+    var isOn = false
+    let perform: () -> Void
+    @LocalState private var hovering = false
+
+    var body: some View {
+        Button(action: perform) {
+            VStack(spacing: 3) {
+                Image(systemName: action.symbol(on: isOn))
+                    .font(.system(size: 13, weight: .semibold)).frame(height: 16)
+                Text(action.title(on: isOn)).font(.system(size: 9.5, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(action.endsCall || stops ? Color.white : isOn ? Color.black.opacity(0.85) : Color.white.opacity(0.88))
+        .onHover { hovering = $0 }
+        .help(action.endsCall ? "End the call" : stops ? action.title(on: true)
+              : isOn ? "Turn \(action.title.lowercased()) off" : action.title)
+    }
+
+    /// While on, the button stops it (Stop Sharing): shown in the purple macOS uses for sharing.
+    private var stops: Bool { isOn && action.onTitle != nil }
+
+    private var background: Color {
+        if action.endsCall { return Color.red.opacity(hovering ? 0.95 : 0.8) }
+        if stops { return Color.purple.opacity(hovering ? 0.95 : 0.8) }
+        if isOn { return Color.white.opacity(hovering ? 1 : 0.9) }
+        return Color.white.opacity(hovering ? 0.15 : 0.08)
+    }
 }
 
 /// The meeting app's own icon when it's installed, else the icon that ships with NotchShelf.

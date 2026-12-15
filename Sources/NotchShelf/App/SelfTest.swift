@@ -25,6 +25,8 @@ enum SelfTest {
             case "matrix": await matrixTests()
             case "phase3": await phase3Tests()
             case "testvideo": await testVideoProbe()
+            case "meetings": await meetingTests()
+            case "meetinglive": await meetingLiveTests()
             default: await run()
             }
             NSApp.terminate(nil)
