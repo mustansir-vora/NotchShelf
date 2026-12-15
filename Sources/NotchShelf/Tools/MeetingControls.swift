@@ -489,7 +489,7 @@ final class MeetingTool: NotchTool {
                    summary: "During a Zoom, Teams, Webex, Slack, Discord, FaceTime or Google Meet call, shows mute and camera buttons in the notch.")
     }
 
-    override var permissions: [PermissionKind] { [.accessibility] }
+    override var permissions: [PermissionKind] { settings.meetingCoverPanel ? [.accessibility, .screenRecording] : [.accessibility] }
 
     func registerShortcuts() {
         let active: () -> Bool = { [weak self] in self?.isRunning ?? false }
@@ -654,6 +654,7 @@ final class MeetingTool: NotchTool {
         if let found {
             lookoutTimer?.invalidate()
             lookoutTimer = nil
+            if call == nil && found.app.panelCamera != nil { Task { await ScreenCover.prepare() } }
             var next = Call(app: found.app, pid: found.pid, started: call?.app == found.app ? call!.started : Date())
             let state = Self.menuState(of: found.app, pid: found.pid)
             next.muted = Self.settle(state.muted, &expectedMuted)
@@ -857,14 +858,20 @@ final class MeetingTool: NotchTool {
             expect()
         }
         Task {
-            let pressed: Bool
+            var pressed: Bool
             let front = NSWorkspace.shared.frontmostApplication
-            if let panel = action.panelControl, await CallPanel.press(panel, restoreFocus: !sharing) {
+            // The sharing picker opens in the middle of the screen, so a share covers it all.
+            let cover = sharing && action.panelControl != nil && CallPanel.menuExtra() != nil
+                ? await ScreenCover.show(over: NSScreen.screens.first.map { CGRect(origin: .zero, size: $0.frame.size) } ?? .zero)
+                : nil
+            if let panel = action.panelControl, await CallPanel.press(panel, restoreFocus: !sharing, cover: cover == nil) {
                 // Pressed in macOS's own panel: no call window, no pointer.
                 self.lastRoute = "panel"
                 pressed = sharing ? await SharingPicker.shareEntireScreen() : true
+                if sharing && pressed { await cover?.remove() } else { cover?.removeNow() }
                 if sharing { await CallPanel.giveFocusBack(to: front) }
             } else {
+                cover?.removeNow()
                 self.lastRoute = "window"
                 // Sharing picks the whole screen in the picker and then puts everything back as
                 // it was, so you stay in your app while your screen is shared.
@@ -1222,9 +1229,13 @@ private struct MeetingSettings: View {
 
     var body: some View {
         Toggle("Click the notch during a call to mute or unmute", isOn: $settings.meetingClickToMute)
+        Toggle(isOn: $settings.meetingCoverPanel) {
+            Text("Hide macOS's call panel while the buttons use it")
+            Text("FaceTime's buttons work through the camera in the menu bar, whose panel opens for a moment. A still picture of the screen covers it meanwhile. Needs Screen & System Audio Recording.")
+        }
         LabeledContent("Mute or unmute") { ShortcutRecorder(actionID: "meeting.mute") }
         LabeledContent("Camera on or off") { ShortcutRecorder(actionID: "meeting.camera") }
-        Text("The buttons use each app's own menus, shortcuts and call controls, so they follow the app's settings. For FaceTime, the camera, Add People, Desk View and Share Screen use macOS's Audio and Video Controls in the menu bar, so FaceTime can stay in the Dock or behind your windows; Add People comes up on its own in the middle of the screen. Share Screen shares your whole screen straight away and turns into Stop Sharing. Captions and End need FaceTime's own controls, which show only under the pointer, so the pointer visits its window for a moment and comes straight back. Google Meet's tab must be the one showing in its browser window.")
+        Text("The buttons use each app's own menus, shortcuts and call controls, so they follow the app's settings. For FaceTime, the camera, Add People, Desk View and Share Screen use macOS's Audio and Video Controls in the menu bar, so FaceTime can stay in the Dock or behind your windows; Add People comes up on its own in the middle of the screen. That panel opens for a moment, hidden under a still picture of the screen when the switch above is on. Share Screen shares your whole screen straight away and turns into Stop Sharing. Captions and End need FaceTime's own controls, which show only under the pointer, so the pointer visits its window for a moment and comes straight back. Google Meet's tab must be the one showing in its browser window.")
             .font(.caption)
             .foregroundStyle(.secondary)
     }
@@ -1391,40 +1402,88 @@ enum CallPanel {
     /// control isn't there.
     /// `restoreFocus` false leaves handing the keyboard back to the caller, for a press that
     /// opens something more in Control Centre (the sharing picker).
-    static func press(_ control: CallControl, restoreFocus: Bool = true) async -> Bool {
+    /// `cover` lays a still picture of the screen over the panel while it's open, when that's
+    /// switched on in Settings, so it isn't seen.
+    static func press(_ control: CallControl, restoreFocus: Bool = true, cover: Bool = true) async -> Bool {
+        await queued { await run(control, restoreFocus: restoreFocus, cover: cover) }
+    }
+
+    /// For the self-test: opens the panel and closes it again, pressing nothing in it.
+    static func peek(cover: Bool) async -> Bool {
+        await queued { await run(nil, restoreFocus: true, cover: cover) }
+    }
+
+    private static func queued(_ job: @escaping @MainActor () async -> Bool) async -> Bool {
         let previous = queue
         let task = Task { @MainActor () -> Bool in
             _ = await previous?.value
-            return await run(control, restoreFocus: restoreFocus)
+            return await job()
         }
         queue = task
         return await task.value
     }
 
-    private static func run(_ control: CallControl, restoreFocus: Bool) async -> Bool {
+    private static func run(_ control: CallControl?, restoreFocus: Bool, cover: Bool) async -> Bool {
         guard AXIsProcessTrusted() else { return false }
         let front = NSWorkspace.shared.frontmostApplication
         defer { if restoreFocus { Task { await giveFocusBack(to: front) } } }
-        var element = find(control)
+        var element = control.flatMap(find)
         var opened = false
+        var screenCover: ScreenCover?
         if element == nil {
-            guard let extra = menuExtra(), AXUIElementPerformAction(extra, kAXPressAction as CFString) == .success else { return false }
+            guard let extra = menuExtra() else { return false }
+            let extraFrame = AXHelpers.frame(extra)
+            if cover, let extraFrame { screenCover = await ScreenCover.show(over: coverArea(extra: extraFrame)) }
+            guard AXUIElementPerformAction(extra, kAXPressAction as CFString) == .success else {
+                screenCover?.removeNow()
+                return false
+            }
             opened = true
             let deadline = Date().addingTimeInterval(1.5)
-            while element == nil && Date() < deadline {
+            while Date() < deadline {
                 try? await Task.sleep(nanoseconds: 20_000_000)
-                element = find(control)
+                if let control { element = find(control) } else if panelIsOpen() { break }
+                if element != nil { break }
             }
+            if let extraFrame { rememberPanel(extra: extraFrame) }
         }
-        let pressed = element.map { AXUIElementPerformAction($0, kAXPressAction as CFString) == .success } ?? false
+        let pressed = control == nil ? opened : element.map { AXUIElementPerformAction($0, kAXPressAction as CFString) == .success } ?? false
         if opened { await close(control) }
+        await screenCover?.remove()
         return pressed
     }
 
+    /// Where a cover goes: the menu bar item and the panel under it, as it was the last time it
+    /// opened, with room for its shadow.
+    static func coverArea(extra: CGRect) -> CGRect {
+        let bar = CGRect(x: extra.minX - 12, y: 0, width: extra.width + 24, height: extra.maxY + 6)
+        let panel: CGRect
+        if let saved = UserDefaults.standard.array(forKey: panelShapeKey) as? [Double], saved.count == 4 {
+            panel = CGRect(x: extra.midX + saved[0], y: saved[1], width: saved[2], height: saved[3])
+        } else {
+            // Before the panel has been seen: room for any of macOS's call panels, whose window
+            // reaches almost to the bottom of the screen.
+            let height = NSScreen.screens.first?.frame.height ?? 900
+            panel = CGRect(x: extra.midX - 420, y: 0, width: 840, height: height)
+        }
+        return bar.union(panel.insetBy(dx: -40, dy: -40))
+    }
+
+    private static let panelShapeKey = "meetingCallPanelShape"
+
+    /// Notes where the open panel is, beside the menu bar item, for the next cover.
+    private static func rememberPanel(extra: CGRect) {
+        let windows = ScreenCover.controlCentreWindows().filter { $0.minY < extra.maxY + 60 && $0.intersects(extra.insetBy(dx: -500, dy: -100)) }
+        guard let first = windows.first else { return }
+        let panel = windows.dropFirst().reduce(first) { $0.union($1) }
+        UserDefaults.standard.set([Double(panel.minX - extra.midX), Double(panel.minY), Double(panel.width), Double(panel.height)],
+                                  forKey: panelShapeKey)
+    }
+
     /// Closes the panel if it's still open (some switches close it themselves).
-    private static func close(_ control: CallControl) async {
+    private static func close(_ control: CallControl?) async {
         try? await Task.sleep(nanoseconds: 60_000_000)
-        guard find(control) != nil || panelIsOpen(), let extra = menuExtra() else { return }
+        guard control.flatMap(find) != nil || panelIsOpen(), let extra = menuExtra() else { return }
         AXUIElementPerformAction(extra, kAXPressAction as CFString)
         for _ in 0..<25 where panelIsOpen() { try? await Task.sleep(nanoseconds: 20_000_000) }
     }
