@@ -795,6 +795,24 @@ extension SelfTest {
             let area = CallPanel.coverArea(extra: extra)
             report("the cover takes in the menu bar item and the panel below it",
                    area.contains(extra) && area.minY <= 0 && area.height > 400, "\(area)")
+            let meet = MeetingApp.catalogue.first { $0.name == "Google Meet" }
+            report("Google Meet's buttons are pressed in its page, wherever its window is",
+                   meet?.pressesInPlace == true && meet?.muteButtons != nil && meet?.cameraButtons != nil)
+            report("Google Meet offers Raise Hand, Captions, Share Screen, React and Leave",
+                   meet?.actions.map(\.title) == ["Raise Hand", "Captions", "Share Screen", "React", "Leave"])
+            let react = meet?.actions.first { $0.title == "React" }
+            report("Meet's React opens its emoji in the notch, sent with the switch that opens its bar of reactions",
+                   react?.picksReaction == true && meet?.reactions?.opener.role == "AXCheckBox"
+                   && meet?.reactions?.standard == ["💖", "👍", "🎉", "👏", "😂", "😮", "😢", "🤔", "👎"])
+            report("an emoji is found whatever skin tone it's shown in",
+                   CallControl.withoutSkinTone("👍🏽") == "👍" && MeetingTool.reactionEmoji("👍🏽") == "👍🏽"
+                   && MeetingTool.reactionEmoji("💖") == "💖" && MeetingTool.reactionEmoji("Skin tone") == nil)
+            let meetShare = meet?.actions.first { $0.title == "Share Screen" }
+            report("Meet's Share Screen answers Safari's prompt however it's worded, and stops with Meet's own Stop",
+                   meetShare?.answersPrompt == true && meetShare?.steps.last?.titles?.contains("Share Screen") == true
+                       && meetShare?.steps.last?.titles?.contains("Allow to Share Screen") == true
+                       && meetShare?.onWhen?.label == "You are presenting" && meetShare?.offSteps.first?.titles?.contains("Stop presenting") == true)
+            report("a Meet lobby or a finished call isn't a call: Leave call must be there", meet?.inCallWhen?.label == "Leave call")
             report("FaceTime's Add People opens on its own in the middle of the screen",
                    faceTime?.actions.first { $0.title == "Add People" }?.sheetSize != nil)
             report("FaceTime's camera, Add People, Desk View and Share Screen go through macOS's call panel",

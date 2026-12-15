@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import SwiftUI
 
 /// Opt-in (`meetinglive`): tests meeting controls on the calls in progress right now. For
 /// each call app using the microphone it checks NotchShelf finds the call, then presses the
@@ -9,6 +10,19 @@ import ApplicationServices
 /// photographs the open notch just after each press; NOTCHSHELF_MEETING_WINDOWS presses
 /// mute and camera with the call window behind another app, minimised and hidden;
 /// NOTCHSHELF_MEETING_ACTION=<button title> presses just that button and closes what opened;
+/// NOTCHSHELF_MEETING_PAGE presses Google Meet's buttons from the notch with its window behind,
+/// in the Dock and hidden; NOTCHSHELF_MEETING_WEBPROBE (with NOTCHSHELF_MEETING_DIR) lists the
+/// controls in Safari web apps' pages, NOTCHSHELF_MEETING_WEBPRESS="label|label" presses them by
+/// label, NOTCHSHELF_MEETING_AXWINDOWS lists the Meet browser's windows and prompts, and
+/// NOTCHSHELF_MEETING_SHAREPROBE (only with the person's go-ahead, in their own call) shares the
+/// screen from the notch for a few seconds and stops it, and NOTCHSHELF_MEETING_PICKERCANCEL
+/// closes macOS's sharing picker with Cancel, for exploring; NOTCHSHELF_MEETING_SHAREDRY=own|meet|as-is
+/// presses Share Screen from the notch and closes macOS's picker with Cancel once its whole-screen
+/// choice is found, sharing nothing; NOTCHSHELF_MEETING_REACT sends a 👍 from the notch with Meet
+/// behind, in the Dock and hidden; NOTCHSHELF_MEETING_RENDER=<folder> draws Meet's notch buttons
+/// and emoji row to PNGs; NOTCHSHELF_MEETING_ELEMENT="words" lists the page's elements whose label
+/// starts with them (NOTCHSHELF_MEETING_ELEMENTPRESS=<role> presses those of that role); NOTCHSHELF_MEETING_DOCKFIRST with
+/// NOTCHSHELF_MEETING_PAGE starts in the Dock, for a call whose captions menu hasn't been opened;
 /// NOTCHSHELF_MEETING_COVER opens and closes macOS's call panel under the cover, pressing nothing
 /// in it, and checks the cover hides it; NOTCHSHELF_MEETING_LOOKOUT makes the running tool miss the call once and checks it finds
 /// it again by itself; NOTCHSHELF_MEETING_ADDCENTRE presses Add People with the call window in the Dock, behind
@@ -34,6 +48,114 @@ extension SelfTest {
         // The tool's own refresh would swap the call under the test; the test sets the call.
         let tool = ToolCenter.shared.meeting
         if tool.isRunning { tool.stop() }
+        if env["NOTCHSHELF_MEETING_WEBPROBE"] != nil, let folder {
+            webProbe(folder: folder)
+            return
+        }
+        if let front = env["NOTCHSHELF_MEETING_SHAREDRY"] {
+            // Share Screen from the notch up to macOS's picker, which is then closed with Cancel:
+            // nothing is shared. NOTCHSHELF_MEETING_SHAREDRY=meet starts with Meet in front,
+            // =own with NotchShelf in front, anything else as it is.
+            await shareDryRun(front: front)
+            return
+        }
+        if let wanted = env["NOTCHSHELF_MEETING_ELEMENT"], let app = MeetingTool.meetBrowser(),
+           let window = MeetingTool.meetWindow(pid: app.processIdentifier) {
+            // Every element in the Meet page whose label or title starts with these words.
+            func walk(_ e: AXUIElement, _ d: Int) {
+                let desc = (AXHelpers.attribute(e, kAXDescriptionAttribute) as? String) ?? ""
+                let title = AXHelpers.title(e) ?? ""
+                if desc.hasPrefix(wanted) || title.hasPrefix(wanted) {
+                    let role = (AXHelpers.attribute(e, kAXRoleAttribute) as? String) ?? "-"
+                    let value = AXHelpers.attribute(e, kAXValueAttribute).map { "\($0)" } ?? "-"
+                    let frame = AXHelpers.frame(e).map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? "-"
+                    var names: CFArray?
+                    AXUIElementCopyActionNames(e, &names)
+                    print("SELFTEST NOTE \(role) '\(desc)' value \(value) at \(frame) actions \((names as? [String])?.joined(separator: ",") ?? "-")")
+                    if let pressing = env["NOTCHSHELF_MEETING_ELEMENTPRESS"], pressing == role {
+                        report("\(role) '\(desc)' is pressed", AXUIElementPerformAction(e, kAXPressAction as CFString) == .success)
+                    }
+                }
+                guard d < 40 else { return }
+                for c in AXHelpers.children(e) { walk(c, d + 1) }
+            }
+            walk(window, 0)
+            return
+        }
+        if let folder = env["NOTCHSHELF_MEETING_RENDER"], let meet = MeetingApp.catalogue.first(where: { $0.inBrowser }) {
+            // The notch's Meet buttons and its emoji row, drawn off screen at the notch's width.
+            func save<V: View>(_ view: V, _ name: String) {
+                let renderer = ImageRenderer(content: view.padding(14).frame(width: 720).background(Color.black))
+                renderer.scale = 2
+                guard let image = renderer.cgImage,
+                      let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+                    return report("\(name) is drawn", false)
+                }
+                try? data.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
+                report("\(name) is drawn", true)
+            }
+            save(HStack(spacing: 6) { ForEach(meet.actions) { MeetingActionButton(action: $0, isOn: false) {} } }, "buttons")
+            save(MeetingReactionRow(choices: meet.reactions?.standard ?? [], close: {}, send: { _ in }), "emoji")
+            return
+        }
+        if env["NOTCHSHELF_MEETING_PICKERCANCEL"] != nil {
+            // Closes macOS's sharing picker with its Cancel button, sharing nothing.
+            guard let picker = SharingPicker.window() else { return report("macOS's sharing picker is open", false) }
+            let cancel = SharingPicker.cancelButton(in: picker)
+            report("the picker's Cancel is pressed", cancel.map { AXUIElementPerformAction($0, kAXPressAction as CFString) == .success } ?? false)
+            for _ in 0..<50 where SharingPicker.window() != nil { await pause(0.05) }
+            report("the picker is closed", SharingPicker.window() == nil)
+            return
+        }
+        if env["NOTCHSHELF_MEETING_AXWINDOWS"] != nil, let app = MeetingTool.meetBrowser() {
+            // Every window and top-level element of the Meet browser, outside its pages.
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            func describe(_ e: AXUIElement) -> String {
+                let role = (AXHelpers.attribute(e, kAXRoleAttribute) as? String) ?? "-"
+                let sub = (AXHelpers.attribute(e, kAXSubroleAttribute) as? String) ?? "-"
+                var title = AXHelpers.title(e) ?? ""
+                if title.hasPrefix("Meet") { title = "Meet…" }
+                var desc = (AXHelpers.attribute(e, kAXDescriptionAttribute) as? String) ?? ""
+                if role == "AXStaticText", let value = AXHelpers.attribute(e, kAXValueAttribute) as? String { desc = value }
+                let frame = AXHelpers.frame(e).map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? ""
+                return "\(role)/\(sub) '\(title)' '\(desc)' \(frame)"
+            }
+            func walk(_ e: AXUIElement, depth: Int) {
+                let role = (AXHelpers.attribute(e, kAXRoleAttribute) as? String) ?? ""
+                print("SELFTEST NOTE " + String(repeating: "  ", count: depth) + describe(e))
+                if role == "AXWebArea" {
+                    // What the page says, briefly: its texts and the roles of what's in it.
+                    var texts: [String] = []
+                    var roles: [String: Int] = [:]
+                    func scan(_ n: AXUIElement, _ d: Int) {
+                        let r = (AXHelpers.attribute(n, kAXRoleAttribute) as? String) ?? "-"
+                        roles[r, default: 0] += 1
+                        if r == "AXStaticText", let v = AXHelpers.attribute(n, kAXValueAttribute) as? String, !v.isEmpty, texts.count < 25 {
+                            texts.append(String(v.prefix(60)))
+                        }
+                        if r == "AXButton" {
+                            texts.append("[button '\(AXHelpers.title(n) ?? "")' '\((AXHelpers.attribute(n, kAXDescriptionAttribute) as? String) ?? "")']")
+                        }
+                        guard d < 40 else { return }
+                        for c in AXHelpers.children(n) { scan(c, d + 1) }
+                    }
+                    scan(e, 0)
+                    print("SELFTEST NOTE page roles: \(roles.sorted { $0.value > $1.value }.prefix(12).map { "\($0.key) \($0.value)" }.joined(separator: ", "))")
+                    print("SELFTEST NOTE page texts: \(texts.joined(separator: " | "))")
+                }
+                guard depth < 7, role != "AXWebArea", role != "AXMenuBar" else { return }
+                for child in AXHelpers.children(e) { walk(child, depth: depth + 1) }
+            }
+            print("SELFTEST NOTE windows: \(AXHelpers.windows(pid: app.processIdentifier).count)")
+            for child in AXHelpers.children(root) where (AXHelpers.attribute(child, kAXRoleAttribute) as? String) != "AXMenuBar" {
+                walk(child, depth: 0)
+            }
+            return
+        }
+        if let labels = env["NOTCHSHELF_MEETING_WEBPRESS"] {
+            await webPress(labels.split(separator: "|").map(String.init))
+            return
+        }
 
         var tested = 0
         let only = env["NOTCHSHELF_MEETING_APP"]
@@ -130,6 +252,18 @@ extension SelfTest {
                         abs($0.minX - wanted.minX) <= 3 && abs($0.minY - wanted.minY) <= 3 && abs($0.width - wanted.width) <= 3 && abs($0.height - wanted.height) <= 3
                     } ?? false, "\(AXHelpers.frame(window).map { "\($0)" } ?? "-")")
                 }
+            }
+            if env["NOTCHSHELF_MEETING_PAGE"] != nil {
+                await pageChecks(app, tool: tool)
+                continue
+            }
+            if env["NOTCHSHELF_MEETING_REACT"] != nil {
+                await reactChecks(app, tool: tool)
+                continue
+            }
+            if env["NOTCHSHELF_MEETING_SHAREPROBE"] != nil {
+                await shareProbe(app, tool: tool, inDock: env["NOTCHSHELF_MEETING_SHAREDOCK"] != nil)
+                continue
             }
             if env["NOTCHSHELF_MEETING_COVER"] != nil {
                 await coverChecks(app)
@@ -436,6 +570,495 @@ extension SelfTest {
         for _ in 0..<50 where CallPanel.panelIsOpen() { await pause(0.02) }
         await CallPanel.giveFocusBack(to: front)
         return value.map { $0 == 1 }
+    }
+
+    /// Exploring: the Safari web apps' windows and the controls in their pages (never Safari's
+    /// own windows, which show what you browse).
+    private static func webProbe(folder: URL) {
+        var out = "mic: " + MicrophoneUsers.current().map { "\($0.bundleID) (\($0.pid))" }.joined(separator: ", ") + "\n"
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            guard let id = app.bundleIdentifier, id.hasPrefix("com.apple.Safari") || id.hasPrefix("com.apple.WebKit") else { continue }
+            out += "\n== \(app.localizedName ?? "?") \(id) pid \(app.processIdentifier) hidden \(app.isHidden) active \(app.isActive)\n"
+            guard id.contains("WebApp") else {
+                out += "  \(AXHelpers.windows(pid: app.processIdentifier).count) windows (not read)\n"
+                continue
+            }
+            out += menuText(pid: app.processIdentifier).split(separator: "\n").map { "  menu " + $0 }.joined(separator: "\n") + "\n"
+            let element = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(element, 1)
+            var count = 0
+            func walk(_ node: AXUIElement, depth: Int, path: String) {
+                count += 1
+                guard count < 6000, depth < 45 else { return }
+                let role = AXHelpers.attribute(node, kAXRoleAttribute) as? String ?? "?"
+                if role == "AXMenuBar" { return }
+                let subrole = AXHelpers.attribute(node, kAXSubroleAttribute) as? String
+                let title = AXHelpers.attribute(node, kAXTitleAttribute) as? String
+                let desc = AXHelpers.attribute(node, kAXDescriptionAttribute) as? String
+                let help = AXHelpers.attribute(node, kAXHelpAttribute) as? String
+                let value = AXHelpers.attribute(node, kAXValueAttribute)
+                let dom = AXHelpers.attribute(node, "AXDOMIdentifier") as? String
+                let interesting = ["AXButton", "AXCheckBox", "AXPopUpButton", "AXMenuButton", "AXWindow", "AXWebArea", "AXToolbar", "AXRadioButton", "AXSheet"].contains(role)
+                if interesting {
+                    var line = String(repeating: " ", count: min(depth, 30)) + role
+                    if let subrole { line += "/\(subrole)" }
+                    if let title, !title.isEmpty { line += " title=\"\(title)\"" }
+                    if let desc, !desc.isEmpty { line += " desc=\"\(desc)\"" }
+                    if let help, !help.isEmpty { line += " help=\"\(help)\"" }
+                    if let value { line += " value=\(String(describing: value).prefix(60))" }
+                    if let dom, !dom.isEmpty { line += " dom=\(dom)" }
+                    if role == "AXWindow" || role == "AXWebArea" {
+                        if let frame = AXHelpers.frame(node) { line += " frame=\(frame)" }
+                        line += " minimised=\(AXHelpers.isMinimized(node))"
+                        if let url = AXHelpers.attribute(node, "AXURL") { line += " url=\(String(describing: url).prefix(80))" }
+                    }
+                    var names: CFArray?
+                    if role != "AXWindow", AXUIElementCopyActionNames(node, &names) == .success, let names = names as? [String] {
+                        line += " actions=\(names.filter { !$0.hasPrefix("AXScroll") && $0 != "AXShowMenu" }.joined(separator: ","))"
+                    }
+                    out += line + "\n"
+                }
+                for child in AXHelpers.children(node) { walk(child, depth: depth + 1, path: path) }
+            }
+            for window in AXHelpers.windows(pid: app.processIdentifier) { walk(window, depth: 1, path: "") }
+            out += "  (\(count) elements)\n"
+        }
+        try? out.write(to: folder.appendingPathComponent("webprobe.txt"), atomically: true, encoding: .utf8)
+        print("SELFTEST NOTE web probe written")
+    }
+
+    /// Google Meet's buttons pressed from the notch with its window behind your windows, in the
+    /// Dock and hidden. Each press shows in the notch at once and stays; the window stays where
+    /// it was, your app stays in front and the pointer doesn't move; and once the page is on
+    /// screen again it shows what the notch does. Everything is put back as it was after each.
+    private static func pageChecks(_ app: MeetingApp, tool: MeetingTool) async {
+        guard app.pressesInPlace else { return skip("\(app.name): buttons pressed in place", "this app's buttons need its window") }
+        tool.debugShow(nil)
+        if !tool.isRunning { tool.start() }
+        tool.refresh()
+        await pause(0.5)
+        guard let call = tool.call, call.app == app, let running = NSRunningApplication(processIdentifier: call.pid),
+              let first = MeetingTool.meetWindow(pid: call.pid) else {
+            return report("\(app.name): the running tool finds the call", false)
+        }
+        report("\(app.name): the running tool finds the call", true)
+        // Looked up afresh each time: the window's element can change on its way to the Dock and back.
+        var window: AXUIElement { MeetingTool.meetWindow(pid: call.pid) ?? first }
+        // Start with the window on screen, behind the app you were using, and its page readable.
+        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        if running.isHidden { running.unhide() }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == call.pid, let other = MeetingTool.frontApp(other: call.pid) {
+            MeetingTool.activate(other.processIdentifier)
+        }
+        for _ in 0..<100 where MeetingTool.menuState(of: app, pid: call.pid).muted == nil { await pause(0.05) }
+        await pause(1)
+        let front = NSWorkspace.shared.frontmostApplication
+        func shows(_ label: String) -> Bool { MeetingTool.meetPage(pid: call.pid)?.labels.contains { $0.hasPrefix(label) } ?? false }
+        let hand = app.actions.first { $0.title == "Raise Hand" }
+        let captions = app.actions.first { $0.title == "Captions" }
+        // What each switch is in the page, and in the notch, and how to press it from the notch.
+        let switches: [(name: String, page: () -> Bool?, notch: () -> Bool?, press: () -> Void)] = [
+            ("mute", { MeetingTool.menuState(of: app, pid: call.pid).muted }, { tool.call?.muted }, { tool.toggleMute() }),
+            ("camera", { MeetingTool.menuState(of: app, pid: call.pid).cameraOn }, { tool.call?.cameraOn }, { tool.toggleCamera() }),
+            ("hand", { shows("Lower hand") }, { hand.map { tool.activeActions.contains($0.id) } }, { if let hand { tool.perform(hand) } }),
+            ("captions", { shows("Turn off live captions") }, { captions.map { tool.activeActions.contains($0.id) } }, { if let captions { tool.perform(captions) } }),
+        ]
+        func windowsNote(_ when: String) {
+            let all = AXHelpers.windows(pid: call.pid)
+            let found = MeetingTool.meetWindow(pid: call.pid)
+            let list = all.enumerated().map { index, w -> String in
+                let title = AXHelpers.title(w) ?? ""
+                let kind = title.hasPrefix("Meet") ? "Meet" : (title.isEmpty ? "untitled" : "other")
+                let labels = AXHelpers.pageLabels(in: w)
+                return "#\(index) \(kind) \((AXHelpers.attribute(w, kAXSubroleAttribute) as? String) ?? "-") min \(AXHelpers.isMinimized(w)) "
+                    + "labels \(labels.count) leave \(labels.contains { $0.hasPrefix("Leave call") })\(found.map { CFEqual($0, w) } == true ? " ← the call" : "")"
+            }
+            print("SELFTEST NOTE windows \(when): " + list.joined(separator: " | "))
+        }
+        windowsNote("at the start")
+        let start = switches.map { $0.page() }
+        guard start[0] != nil, start[1] != nil else {
+            return report("\(app.name): the page's buttons can be read", false, locked() ? "the screen is locked" : "no microphone or camera button")
+        }
+        print("SELFTEST NOTE \(app.name) at the start: " + zip(switches, start).map { "\($0.name) \(String(describing: $1))" }.joined(separator: ", "))
+        func locked() -> Bool { NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.loginwindow" }
+        let broughtOut = "in the Dock, the captions menu brought out"
+        // NOTCHSHELF_MEETING_DOCKFIRST: in a call whose captions menu hasn't been opened yet, the
+        // Dock comes first, so captions there bring the window out for real.
+        let places = ProcessInfo.processInfo.environment["NOTCHSHELF_MEETING_DOCKFIRST"] != nil
+            ? ["in the Dock", "behind your windows", "hidden"] : ["behind your windows", "in the Dock", "hidden", broughtOut]
+        if places.first == "in the Dock" {
+            print("SELFTEST NOTE the captions menu is \(shows("Turn on captions") ? "in the page already" : "not in the page yet")")
+        }
+        for place in places {
+            // A locked screen shows no page to read.
+            guard !locked() else { return report("\(app.name): the screen is unlocked for the test", false, "stopped before \(place)") }
+            let inDock = place.hasPrefix("in the Dock")
+            // As before the captions menu has been opened in a call: the window has to come out for it.
+            MeetingTool.debugBringOut = place == broughtOut
+            let switches = place == broughtOut ? switches.filter { $0.name == "captions" } : switches
+            let start = place == broughtOut ? [start[3]] : start
+            if inDock { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) }
+            if place == "hidden" { running.hide() }
+            await pause(1.2)
+            windowsNote(place)
+            let minimisedBefore = AXHelpers.isMinimized(window)
+            let pointer = NSEvent.mouseLocation
+            var expected: [Bool?] = []
+            for item in switches {
+                let before = item.notch()
+                let started = Date()
+                item.press()
+                report("\(app.name) \(place): \(item.name) shows in the notch at once", item.notch() != before && item.notch() != nil,
+                       "\(String(describing: before)) → \(String(describing: item.notch()))")
+                await pause(item.name == "captions" ? 2.5 : 1.2)
+                print("SELFTEST NOTE \(place) \(item.name): route \(tool.lastRoute), in the Dock \(AXHelpers.isMinimized(window)), hidden \(running.isHidden), "
+                      + "page reads \(String(describing: item.page())), camera \(CameraUse.isAnyCameraRunning.map { $0 ? "running" : "stopped" } ?? "?")")
+                report("\(app.name) \(place): \(item.name) stays as pressed in the notch", item.notch() != before,
+                       String(format: "%.1f s on: %@", Date().timeIntervalSince(started), String(describing: item.notch())))
+                if place == "behind your windows" {
+                    report("\(app.name) \(place): \(item.name) reaches the page", item.page() == item.notch(),
+                           "page \(String(describing: item.page())), notch \(String(describing: item.notch()))")
+                }
+                expected.append(item.notch())
+            }
+            report("\(app.name) \(place): the window is where it was", AXHelpers.isMinimized(window) == minimisedBefore && running.isHidden == (place == "hidden"),
+                   "in the Dock \(AXHelpers.isMinimized(window)), hidden \(running.isHidden)")
+            report("\(app.name) \(place): your app stays in front", NSWorkspace.shared.frontmostApplication == front,
+                   NSWorkspace.shared.frontmostApplication?.localizedName ?? "-")
+            let moved = hypot(NSEvent.mouseLocation.x - pointer.x, NSEvent.mouseLocation.y - pointer.y)
+            report("\(app.name) \(place): the pointer stays still", moved < 2, String(format: "moved %.0f pt", moved))
+            // On screen again: the page shows what the notch showed.
+            MeetingTool.debugBringOut = false
+            if inDock { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+            if place == "hidden" { running.unhide() }
+            if let front { MeetingTool.activate(front.processIdentifier) }
+            // The page rebuilds what it shows once it's back on screen.
+            let back = Date()
+            while Date().timeIntervalSince(back) < 8, zip(switches, expected).contains(where: { $0.page() != $1 }) { await pause(0.1) }
+            print(String(format: "SELFTEST NOTE %@ %@: the page caught up after %.1f s", app.name, place, Date().timeIntervalSince(back)))
+            await pause(0.5)
+            for (index, item) in switches.enumerated() {
+                report("\(app.name) \(place): once on screen, the page's \(item.name) is as pressed", item.page() == expected[index],
+                       "page \(String(describing: item.page())), pressed \(String(describing: expected[index]))")
+                report("\(app.name) \(place): and the notch agrees about \(item.name)", item.notch() == item.page(),
+                       "notch \(String(describing: item.notch()))")
+            }
+            // Back as it was, with the window on screen.
+            for (index, item) in switches.enumerated() where item.page() != start[index] {
+                item.press()
+                for _ in 0..<60 where item.page() != start[index] { await pause(0.05) }
+                await pause(0.6)
+            }
+            report("\(app.name) \(place): everything is back as it was", switches.map { $0.page() } == start,
+                   switches.map { "\($0.name) \(String(describing: $0.page()))" }.joined(separator: ", "))
+        }
+        tool.stop()
+    }
+
+    /// Sends a 👍 from the notch with Meet behind your windows, in the Dock and hidden: it's sent,
+    /// Meet's bar of reactions is closed again, Meet stays where it was with your app in front.
+    private static func reactChecks(_ app: MeetingApp, tool: MeetingTool) async {
+        guard app.reactions != nil else { return skip("\(app.name): reactions", "this app has none in the notch") }
+        if !tool.isRunning { tool.start() }
+        tool.refresh()
+        await pause(0.5)
+        guard let call = tool.call, call.app == app, let running = NSRunningApplication(processIdentifier: call.pid),
+              let first = MeetingTool.meetWindow(pid: call.pid) else {
+            return report("\(app.name): the running tool finds the call", false)
+        }
+        var window: AXUIElement { MeetingTool.meetWindow(pid: call.pid) ?? first }
+        // Your app in front, as when you click in the notch; Meet out and behind it.
+        let own = NSWorkspace.shared.frontmostApplication.flatMap { $0.processIdentifier == call.pid ? nil : $0 }
+            ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").first
+        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        if running.isHidden { running.unhide() }
+        await pause(1)
+        if let own { MeetingTool.activate(own.processIdentifier) }
+        await pause(0.5)
+        let choices = tool.reactionChoices()
+        report("\(app.name): React offers the call's emoji", choices.count >= 5 && choices.contains("👍"), choices.joined(separator: " "))
+        func barOpen() -> Bool? {
+            guard let toggle = AXHelpers.find(CallControl(label: "Send a reaction", role: "AXCheckBox"), under: window) else { return nil }
+            return (AXHelpers.attribute(toggle, kAXValueAttribute) as? NSNumber)?.boolValue
+        }
+        for place in ["behind your windows", "in the Dock", "hidden"] {
+            guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier != "com.apple.loginwindow" else {
+                return report("\(app.name): the screen is unlocked for the test", false, "stopped before \(place)")
+            }
+            if place == "in the Dock" { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue) }
+            if place == "hidden" { running.hide() }
+            await pause(1.2)
+            let front = NSWorkspace.shared.frontmostApplication
+            let pointer = NSEvent.mouseLocation
+            let started = Date()
+            tool.react("👍")
+            while tool.lastReaction == nil && Date().timeIntervalSince(started) < 10 { await pause(0.05) }
+            report("\(app.name) \(place): 👍 is sent from the notch", tool.lastReaction == true,
+                   String(format: "%.1f s", Date().timeIntervalSince(started)))
+            if place == "behind your windows" {
+                // What shows the reaction in the call, outside the bar's own buttons.
+                var seen: [String] = []
+                func walk(_ e: AXUIElement, _ d: Int) {
+                    let role = (AXHelpers.attribute(e, kAXRoleAttribute) as? String) ?? "-"
+                    for key in [kAXDescriptionAttribute, kAXValueAttribute, kAXTitleAttribute] {
+                        if let text = AXHelpers.attribute(e, key) as? String, text.contains("👍"), role != "AXButton" {
+                            seen.append("\(role) '\(text.prefix(60))'")
+                        }
+                    }
+                    guard d < 40 else { return }
+                    for c in AXHelpers.children(e) { walk(c, d + 1) }
+                }
+                for _ in 0..<6 where seen.isEmpty { walk(window, 0); await pause(0.25) }
+                print("SELFTEST NOTE the reaction in the page: \(Set(seen).sorted().joined(separator: " | "))")
+            }
+            await pause(0.5)
+            report("\(app.name) \(place): the window is where it was",
+                   AXHelpers.isMinimized(window) == (place == "in the Dock") && running.isHidden == (place == "hidden"),
+                   "in the Dock \(AXHelpers.isMinimized(window)), hidden \(running.isHidden)")
+            report("\(app.name) \(place): your app stays in front", NSWorkspace.shared.frontmostApplication == front,
+                   NSWorkspace.shared.frontmostApplication?.localizedName ?? "-")
+            report("\(app.name) \(place): the pointer stays still", hypot(NSEvent.mouseLocation.x - pointer.x, NSEvent.mouseLocation.y - pointer.y) < 2)
+            if place == "in the Dock" { AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+            if place == "hidden" { running.unhide() }
+            if let own { MeetingTool.activate(own.processIdentifier) }
+            await pause(1.5)
+            report("\(app.name) \(place): Meet's bar of reactions is closed again", barOpen() == false,
+                   String(describing: barOpen()))
+        }
+        tool.stop()
+    }
+
+    /// Presses Share Screen from the notch, answers Safari's prompt, finds the whole screen in
+    /// macOS's picker and then cancels the picker: everything a share does, but nothing shared.
+    private static func shareDryRun(front: String) async {
+        let tool = ToolCenter.shared.meeting
+        if !tool.isRunning { tool.start() }
+        tool.refresh()
+        await pause(0.5)
+        guard let call = tool.call, call.app.pressesInPlace, let share = call.app.actions.first(where: { $0.title == "Share Screen" }) else {
+            return report("a Meet call with Share Screen is found", false)
+        }
+        if front == "meet" { MeetingTool.activate(call.pid) }
+        if front == "own" { NSApp.activate(ignoringOtherApps: true) }
+        await pause(0.8)
+        print("SELFTEST NOTE in front: \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "-")")
+        var found = false
+        SharingPicker.testPick = {
+            if let picker = SharingPicker.window() {
+                var button = SharingPicker.entireScreenButton(in: picker)
+                for _ in 0..<50 where button == nil {
+                    await pause(0.03)
+                    button = SharingPicker.entireScreenButton(in: picker)
+                }
+                found = button != nil
+                if let cancel = SharingPicker.cancelButton(in: picker) { AXUIElementPerformAction(cancel, kAXPressAction as CFString) }
+            }
+        }
+        defer { SharingPicker.testPick = nil }
+        let started = Date()
+        tool.perform(share)
+        // Until the picker has come and gone, or the notch has given up.
+        var sawPicker = false
+        while Date().timeIntervalSince(started) < 10 {
+            if SharingPicker.window() != nil { sawPicker = true }
+            if sawPicker && SharingPicker.window() == nil { break }
+            await pause(0.05)
+        }
+        await pause(1)
+        report("Safari's prompt is answered and macOS's picker opens", sawPicker || found)
+        report("the picker's whole-screen choice is found", found)
+        // Closed with nothing picked, the picker leaves Meet saying it needs permission.
+        var refusal = MeetingTool.shareRefusal(pid: call.pid)
+        for _ in 0..<20 where refusal == nil && found {
+            await pause(0.1)
+            refusal = MeetingTool.shareRefusal(pid: call.pid)
+        }
+        if let refusal {
+            AXUIElementPerformAction(refusal, kAXPressAction as CFString)
+            await pause(0.5)
+            report("Meet's message about permission is closed", MeetingTool.shareRefusal(pid: call.pid) == nil)
+        } else {
+            print("SELFTEST NOTE Meet showed no message about permission")
+        }
+        await pause(1)
+        let labels = MeetingTool.meetPage(pid: call.pid)?.labels ?? []
+        report("nothing is shared", !labels.contains { $0.hasPrefix("You are presenting") } && labels.contains { $0.hasPrefix("Share screen") })
+        report("no prompt is left open", !MeetingTool.promptIsOpen(pid: call.pid) && SharingPicker.window() == nil)
+        print("SELFTEST NOTE in front after: \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "-")")
+        tool.stop()
+    }
+
+    /// Exploring, only with the person's go-ahead, in a call of their own: shares the whole
+    /// screen from the notch for a few seconds, lists what the page shows meanwhile, stops the
+    /// share from the notch (or with what the page offers) and checks it stopped.
+    private static func shareProbe(_ app: MeetingApp, tool: MeetingTool, inDock: Bool) async {
+        tool.debugShow(nil)
+        if !tool.isRunning { tool.start() }
+        tool.refresh()
+        await pause(0.5)
+        guard let call = tool.call, call.app == app, app.pressesInPlace,
+              let share = app.actions.first(where: { $0.title == "Share Screen" }),
+              let window = MeetingTool.meetWindow(pid: call.pid) else {
+            return report("\(app.name): a call with Share Screen is found", false)
+        }
+        func labels() -> [String] { AXHelpers.pageLabels(in: window) }
+        // The name the person joined with shows in some labels, which may come and go: it's
+        // left out of what's printed.
+        var names = Set<String>()
+        func shown(_ list: [String]) -> String {
+            for label in list where label.hasPrefix("More options for ") { names.insert(String(label.dropFirst("More options for ".count))) }
+            return list.map { label in names.reduce(label) { $0.replacingOccurrences(of: $1, with: "<name>") } }.joined(separator: " | ")
+        }
+        func frontName() -> String { NSWorkspace.shared.frontmostApplication?.localizedName ?? "-" }
+        if inDock {
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            await pause(1.2)
+        }
+        let before = labels()
+        let front = NSWorkspace.shared.frontmostApplication
+        print("SELFTEST NOTE before: front \(frontName()), in the Dock \(AXHelpers.isMinimized(window)), labels: \(shown(before))")
+        func watch(_ what: String, for seconds: Double) async {
+            let began = Date()
+            var last = ""
+            while Date().timeIntervalSince(began) < seconds {
+                let now = labels()
+                let line = "prompt \(MeetingTool.promptIsOpen(pid: call.pid)), front \(frontName()), in the Dock \(AXHelpers.isMinimized(window)), "
+                    + "notch \(tool.activeActions.contains(share.id) ? "sharing" : "not sharing"), "
+                    + "added: \(shown(now.filter { !before.contains($0) })), gone: \(shown(before.filter { !now.contains($0) }))"
+                if line != last { print(String(format: "SELFTEST NOTE %@ %.2f s: %@", what, Date().timeIntervalSince(began), line)); last = line }
+                await pause(0.05)
+            }
+        }
+        let started = Date()
+        tool.perform(share)
+        await watch("sharing", for: 5)
+        report("\(app.name): your app is in front while sharing", NSWorkspace.shared.frontmostApplication == front, frontName())
+        report("\(app.name): the window is where it was", AXHelpers.isMinimized(window) == inDock)
+        let during = labels()
+        print("SELFTEST NOTE while sharing (\(String(format: "%.1f", Date().timeIntervalSince(started))) s): \(shown(during))")
+        // Buttons named by a title only, which the labels above leave out.
+        var titled: [String] = []
+        func titles(_ e: AXUIElement, _ d: Int) {
+            if (AXHelpers.attribute(e, kAXRoleAttribute) as? String) == "AXButton", let t = AXHelpers.title(e), !t.isEmpty,
+               ((AXHelpers.attribute(e, kAXDescriptionAttribute) as? String) ?? "").isEmpty {
+                titled.append(t)
+            }
+            guard d < 40 else { return }
+            for c in AXHelpers.children(e) { titles(c, d + 1) }
+        }
+        titles(window, 0)
+        print("SELFTEST NOTE buttons with a title only: \(shown(titled))")
+        report("\(app.name): the notch shows the share", tool.activeActions.contains(share.id))
+        // Stopped from the notch; if its button isn't the one the page offers, with what the page offers.
+        tool.perform(share)
+        await watch("stopping", for: 3)
+        var after = labels()
+        let stopped = !after.contains { $0.hasPrefix("You are presenting") } && after.contains { $0.hasPrefix("Share screen") }
+        report("\(app.name): the share is stopped from the notch", stopped, shown(after.filter { !before.contains($0) }))
+        if !stopped {
+            for label in titled where label.hasPrefix("Stop") && (label.localizedCaseInsensitiveContains("present") || label.localizedCaseInsensitiveContains("shar")) {
+                if let element = AXHelpers.find(CallControl(menuItem: label), under: window) {
+                    print("SELFTEST NOTE pressing \(shown([label])) to stop the share")
+                    AXUIElementPerformAction(element, kAXPressAction as CFString)
+                    await watch("stopping by the page", for: 3)
+                    after = labels()
+                    if after.contains(where: { $0.hasPrefix("Share screen") }) { break }
+                }
+            }
+            report("\(app.name): the share is stopped", after.contains { $0.hasPrefix("Share screen") }, shown(after))
+        }
+        report("\(app.name): the notch shows no share", !tool.activeActions.contains(share.id))
+        if inDock {
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            if let front { MeetingTool.activate(front.processIdentifier) }
+            await pause(1.5)
+            print("SELFTEST NOTE on screen again: \(shown(labels()))")
+        }
+        tool.stop()
+    }
+
+    /// The call controls in a page, with the values of the switches.
+    static func webControls(pid: pid_t) -> String {
+        var found: [String] = []
+        func walk(_ node: AXUIElement, depth: Int) {
+            guard depth < 40 else { return }
+            let role = AXHelpers.attribute(node, kAXRoleAttribute) as? String ?? ""
+            if role == "AXMenuBar" || role == "AXToolbar" { return }
+            if ["AXButton", "AXCheckBox", "AXPopUpButton"].contains(role), let desc = AXHelpers.attribute(node, kAXDescriptionAttribute) as? String, !desc.isEmpty {
+                let value = role == "AXCheckBox" ? "=\(AXHelpers.attribute(node, kAXValueAttribute).map { "\($0)" } ?? "?")" : ""
+                found.append(desc + value)
+            }
+            for child in AXHelpers.children(node) { walk(child, depth: depth + 1) }
+        }
+        for window in AXHelpers.windows(pid: pid) { walk(window, depth: 0) }
+        return found.joined(separator: " | ")
+    }
+
+    /// Exploring: presses the page's controls by their labels, one after another, reporting
+    /// what the page shows after each and whether the app came forward.
+    private static func webPress(_ labels: [String]) async {
+        guard let app = MeetingTool.meetBrowser() else { return report("a Meet window is found", false) }
+        let pid = app.processIdentifier
+        func state() -> String {
+            let window = AXHelpers.windows(pid: pid).first
+            return "front \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "-"), minimised \(window.map(AXHelpers.isMinimized) ?? false), hidden \(app.isHidden)"
+        }
+        print("SELFTEST NOTE before: \(state())")
+        print("SELFTEST NOTE controls: \(webControls(pid: pid))")
+        let env = ProcessInfo.processInfo.environment
+        var blank: NSWindow?
+        if env["NOTCHSHELF_MEETING_WEBCOVER"] != nil, let screen = NSScreen.screens.first {
+            // A plain grey window of the test's over the whole screen, so Meet is covered.
+            let window = NSWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.backgroundColor = .darkGray
+            window.isReleasedWhenClosed = false
+            window.orderFrontRegardless()
+            blank = window
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            print("SELFTEST NOTE covered: \(state())")
+        }
+        if env["NOTCHSHELF_MEETING_WEBHIDE"] != nil {
+            app.hide()
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            print("SELFTEST NOTE hidden: \(state())")
+        }
+        defer {
+            blank?.orderOut(nil)
+            if env["NOTCHSHELF_MEETING_WEBHIDE"] != nil { app.unhide() }
+        }
+        if let wanted = ProcessInfo.processInfo.environment["NOTCHSHELF_MEETING_WEBMINIMISED"], let window = AXHelpers.windows(pid: pid).first {
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, (wanted == "1") as CFBoolean)
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            print("SELFTEST NOTE after setting minimised \(wanted): \(state())")
+            print("SELFTEST NOTE controls: \(webControls(pid: pid))")
+        }
+        for label in labels {
+            let started = Date()
+            guard let element = AXHelpers.find(CallControl(label: label), in: pid) ?? AXHelpers.find(CallControl(menuItem: label), in: pid) else {
+                report("\(label): found", false)
+                continue
+            }
+            let found = Date().timeIntervalSince(started)
+            let pressed = AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+            report("\(label): pressed", pressed, String(format: "found in %.2f s", found))
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            print("SELFTEST NOTE after \(label): \(state())")
+            print("SELFTEST NOTE controls: \(webControls(pid: pid))")
+            let windows = AXHelpers.windows(pid: pid).map { window -> String in
+                let sheets = AXHelpers.children(window).filter { (AXHelpers.attribute($0, kAXRoleAttribute) as? String) == "AXSheet" }
+                return "\(AXHelpers.attribute(window, kAXSubroleAttribute) as? String ?? "?") \(AXHelpers.frame(window).map { "\($0)" } ?? "-") sheets \(sheets.count)"
+            }
+            print("SELFTEST NOTE windows: \(windows.joined(separator: "; ")); macOS picker \(SharingPicker.window() != nil ? "open" : "closed")")
+        }
+        if blank != nil || env["NOTCHSHELF_MEETING_WEBHIDE"] != nil {
+            blank?.orderOut(nil)
+            blank = nil
+            if env["NOTCHSHELF_MEETING_WEBHIDE"] != nil { app.unhide() }
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            print("SELFTEST NOTE shown again: \(state())")
+            print("SELFTEST NOTE controls: \(webControls(pid: pid))")
+        }
     }
 
     /// What's on screen every 10 ms, read on a background queue: Control Centre's panels and

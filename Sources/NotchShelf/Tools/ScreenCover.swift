@@ -72,7 +72,7 @@ final class ScreenCover {
 
     /// Takes a picture of the area and puts it up over it. Nil when covering isn't wanted or
     /// possible; the job then goes ahead uncovered.
-    static func show(over area: CGRect) async -> ScreenCover? {
+    static func show(over area: CGRect, atMost seconds: Double = 4) async -> ScreenCover? {
         guard isWanted, let screen = NSScreen.screens.first else { return nil }
         let area = area.intersection(CGRect(origin: .zero, size: screen.frame.size)).integral
         // A window of NotchShelf's at the normal level there (Settings) can't be lifted above
@@ -98,20 +98,23 @@ final class ScreenCover {
         }
         if let space, let tagged = image.copy(colorSpace: space) { image = tagged }
         lastCaptureTime = Date().timeIntervalSince(started)
-        let cover = ScreenCover(image: image, area: area, scale: scale)
+        let cover = ScreenCover(image: image, area: area, scale: scale, atMost: seconds)
         // A frame for the window server to draw it before what it hides appears.
         CATransaction.flush()
         try? await Task.sleep(nanoseconds: 30_000_000)
         return cover
     }
 
-    private init(image: CGImage, area: CGRect, scale: CGFloat) {
+    private init(image: CGImage, area: CGRect, scale: CGFloat, atMost seconds: Double) {
         self.area = area
         self.image = image
         let frame = ScreenGeometry.cocoa(fromCG: area)
         panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = Self.level
-        panel.isOpaque = true
+        // The picture is solid, but the window says it isn't: windows under it still count as
+        // seen, so a call page brought out under it keeps showing what changes.
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
         panel.animationBehavior = .none
@@ -134,7 +137,7 @@ final class ScreenCover {
         panel.orderFrontRegardless()
         windowNumber = panel.windowNumber
         // Never left up by mistake.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             MainActor.assumeIsolated { self?.takeDown() }
         }
     }

@@ -506,6 +506,8 @@ enum DictationLanguages {
 struct MeetingTabView: View {
     @ObservedObject var tool: MeetingTool
     @ObservedObject private var shortcuts = ShortcutCenter.shared
+    /// The call's emoji, while React has opened them in place of the buttons.
+    @LocalState private var reactions: [String]?
 
     var body: some View {
         let _ = shortcuts.revision
@@ -540,11 +542,19 @@ struct MeetingTabView: View {
                                            enabled: call.app.canSwitchCamera, action: tool.toggleCamera)
                         }
                         // More of what the call app offers: adding people, sharing the screen…
-                        if compact {
+                        if compact, let choices = reactions {
+                            // React's emoji, in place of the buttons: the one picked is sent.
+                            MeetingReactionRow(choices: choices, close: { reactions = nil }) { emoji in
+                                reactions = nil
+                                tool.react(emoji)
+                            }
+                            // Back to the buttons when the notch closes.
+                            .onDisappear { reactions = nil }
+                        } else if compact {
                             HStack(spacing: 6) {
                                 ForEach(call.app.actions) { action in
                                     MeetingActionButton(action: action, isOn: tool.activeActions.contains(action.id)) {
-                                        tool.perform(action)
+                                        if action.picksReaction { reactions = tool.reactionChoices() } else { tool.perform(action) }
                                     }
                                 }
                             }
@@ -578,6 +588,48 @@ struct MeetingTabView: View {
     }
 
     private func key(_ id: String) -> String? { shortcuts.shortcut(for: id)?.display }
+}
+
+/// The emoji a call offers as reactions, in a row in the notch, with a way back to the buttons.
+struct MeetingReactionRow: View {
+    let choices: [String]
+    let close: () -> Void
+    let send: (String) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ReactionKey(help: "Back to the buttons", action: close) {
+                Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white.opacity(0.8))
+            }
+            .frame(maxWidth: 34)
+            ForEach(choices, id: \.self) { emoji in
+                ReactionKey(help: "Send \(emoji)", action: { send(emoji) }) {
+                    Text(emoji).font(.system(size: 21))
+                }
+            }
+        }
+    }
+}
+
+private struct ReactionKey<Label: View>: View {
+    let help: String
+    let action: () -> Void
+    @ViewBuilder let label: Label
+    @LocalState private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            label
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(Color.white.opacity(hovering ? 0.16 : 0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .scaleEffect(hovering ? 1.06 : 1)
+                .animation(.easeOut(duration: 0.12), value: hovering)
+                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(help)
+    }
 }
 
 /// A small button for something more the call app offers. Ending the call is red.
