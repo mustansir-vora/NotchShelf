@@ -172,6 +172,11 @@ extension DebugSnapshots {
         notch.expand(tab: .meeting, pin: true)
         await wait(1.0)
         snap(notch.debugContentView, to: dir, name: "31-tab-meeting-in-call")
+        if let faceTime = MeetingApp.catalogue.first(where: { $0.name == "FaceTime" }) {
+            center.meeting.debugShow(.init(app: faceTime, pid: 1, started: Date().addingTimeInterval(-95), muted: false, cameraOn: true))
+            await wait(0.6)
+            snap(notch.debugContentView, to: dir, name: "31b-tab-meeting-facetime")
+        }
         center.meeting.debugShow(nil)
         center.dictation.debugSetRecent([])
         settings.enabledTools = [center.lyrics].map(\.id)

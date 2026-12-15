@@ -718,10 +718,46 @@ extension SelfTest {
         }
     }
 
-    private static func meetingTests() async {
+    /// A microphone other than the default that's safe to open in a test: built in, USB or
+    /// virtual, never Bluetooth (which would switch AirPods to call mode) or an iPhone.
+    private static func otherMicrophoneName() -> String? {
+        func property<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                         _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, _ empty: T) -> (T, UInt32)? {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+            var value = empty
+            var size = UInt32(MemoryLayout<T>.size)
+            return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? (value, size) : nil
+        }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr else { return nil }
+        var devices = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &devices) == noErr else { return nil }
+        // Combined devices are left out: apps make hidden ones that other apps can't open.
+        let safe: Set<UInt32> = [kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeVirtual]
+        for device in devices where device != MicrophoneUsers.defaultInputDevice {
+            var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            var streamSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(device, &streams, 0, nil, &streamSize) == noErr, streamSize > 0,
+                  let transport = property(device, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, UInt32(0))?.0,
+                  safe.contains(transport) else { continue }
+            var nameAddress = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal,
+                                                         mElement: kAudioObjectPropertyElementMain)
+            var name: Unmanaged<CFString>?
+            var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            if AudioObjectGetPropertyData(device, &nameAddress, 0, nil, &nameSize, &name) == noErr,
+               let text = name?.takeRetainedValue() as String? { return text }
+        }
+        return nil
+    }
+
+    static func meetingTests() async {
         let cases: [(String, String?)] = [("us.zoom.xos", "Zoom"), ("com.microsoft.teams2", "Microsoft Teams"),
                                           ("com.google.Chrome.helper", "Google Meet"), ("com.apple.WebKit.GPU", "Google Meet"),
-                                          ("Cisco-Systems.Spark", "Webex"), ("com.example.recorder", nil)]
+                                          ("Cisco-Systems.Spark", "Webex"), ("com.apple.avconferenced", "FaceTime"),
+                                          ("com.apple.CoreSpeech", nil), ("com.example.recorder", nil)]
         let wrong = cases.filter { MeetingApp.matching(bundleID: $0.0)?.name != $0.1 }
         report("call apps are recognised from the process using the mic", wrong.isEmpty, wrong.map(\.0).joined(separator: ", "))
         let zoom = MeetingTool.detect(users: [.init(pid: 4242, bundleID: "us.zoom.xos")])
@@ -729,6 +765,46 @@ extension SelfTest {
         if MeetingTool.meetBrowser() == nil {
             report("a browser using the mic isn't a call without a Meet tab",
                    MeetingTool.detect(users: [.init(pid: 4243, bundleID: "com.google.Chrome.helper")]) == nil)
+        }
+        // FaceTime's sound runs in a system service, which counts only while FaceTime is open.
+        let faceTimeOpen = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.apple.FaceTime" }
+        let viaService = MeetingTool.detect(users: [.init(pid: 4244, bundleID: "com.apple.avconferenced")])
+        report("a FaceTime call is found from the service that carries its sound",
+               faceTimeOpen ? viaService?.app.name == "FaceTime" && viaService?.pid != 4244 : viaService == nil,
+               faceTimeOpen ? "FaceTime is open" : "FaceTime is closed, so it isn't a call")
+        // FaceTime's camera, captions, sharing and adding people are pressed in its window.
+        if let faceTime = MeetingApp.catalogue.first(where: { $0.name == "FaceTime" }) {
+            report("FaceTime can mute and switch its camera from the notch", faceTime.canMute && faceTime.canSwitchCamera)
+            report("FaceTime's extra buttons are offered",
+                   faceTime.actions.map(\.title) == ["Add People", "Desk View", "Captions", "Share Screen", "End"],
+                   faceTime.actions.map(\.title).joined(separator: ", "))
+        }
+        let symbols = MeetingApp.catalogue.flatMap(\.actions).flatMap { $0.onWhen == nil ? [$0.symbol] : [$0.symbol, $0.symbol(on: true)] }
+        let missing = symbols.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil }
+        report("every extra button has an icon", missing.isEmpty, missing.joined(separator: ", "))
+        if let share = MeetingApp.catalogue.first(where: { $0.name == "FaceTime" })?.actions.first(where: { $0.title == "Share Screen" }) {
+            report("FaceTime's Share Screen turns into Stop Sharing while a share is on",
+                   share.title(on: true) == "Stop Sharing" && share.opensSharingPicker && share.offSteps == [CallControl(id: "stop")]
+                       && share.knownWhen != nil)
+            let faceTime = MeetingApp.catalogue.first { $0.name == "FaceTime" }
+            let throughPanel = faceTime?.actions.filter { $0.panelControl != nil }.map(\.title) ?? []
+            report("FaceTime's Add People opens on its own in the middle of the screen",
+                   faceTime?.actions.first { $0.title == "Add People" }?.sheetSize != nil)
+            report("FaceTime's camera, Add People, Desk View and Share Screen go through macOS's call panel",
+                   faceTime?.panelCamera != nil && throughPanel == ["Add People", "Desk View", "Share Screen"], throughPanel.joined(separator: ", "))
+        }
+        // A press shows at once and holds until the app agrees, or for a moment if it never does.
+        var pending: (value: Bool, until: Date)? = (true, Date().addingTimeInterval(2))
+        let held = MeetingTool.settle(false, &pending)
+        let agreed = MeetingTool.settle(true, &pending)
+        var stale: (value: Bool, until: Date)? = (true, Date().addingTimeInterval(-1))
+        let gaveUp = MeetingTool.settle(false, &stale)
+        report("a pressed button shows its new state until the app catches up",
+               held == true && agreed == true && pending == nil && gaveUp == false && stale == nil)
+        if let running = CameraUse.isAnyCameraRunning {
+            report("Core Media says whether a camera is running", true, running ? "one is running" : "none running")
+        } else {
+            skip("Core Media says whether a camera is running", "this Mac has no camera")
         }
         report("our own use of the mic never counts as a call",
                MeetingTool.detect(users: [.init(pid: getpid(), bundleID: "us.zoom.xos")]) == nil)
@@ -745,6 +821,55 @@ extension SelfTest {
                 report("a process using the mic shows up in the list", false, error.localizedDescription)
             }
             mic.stop()
+            // A call on a microphone that isn't the default (a headset, or AirPods that became
+            // the default after NotchShelf started) leaves the default mic idle, so only
+            // watching each app catches it.
+            let tool = ToolCenter.shared.meeting
+            let wasRunning = tool.isRunning
+            if !wasRunning { tool.start() }
+            if let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first(where: FileManager.default.isExecutableFile),
+               let name = otherMicrophoneName() {
+                await pause(1)
+                let before = tool.refreshCount
+                let second = Process()
+                second.executableURL = URL(fileURLWithPath: ffmpeg)
+                second.arguments = ["-hide_banner", "-loglevel", "error", "-f", "avfoundation", "-i", ":" + name,
+                                    "-t", "5", "-f", "null", "-"]
+                second.standardOutput = FileHandle.nullDevice
+                second.standardError = FileHandle.nullDevice
+                do {
+                    try second.run()
+                    await pause(3)
+                    let listed = MicrophoneUsers.current().contains { $0.pid == second.processIdentifier }
+                    report("a call on a microphone that isn't the default is noticed",
+                           listed && tool.refreshCount > before,
+                           "checked \(tool.refreshCount - before) times; the app using \(name) is \(listed ? "listed" : "not listed")")
+                    second.terminate()
+                    second.waitUntilExit()
+                } catch {
+                    report("a call on a microphone that isn't the default is noticed", false, error.localizedDescription)
+                }
+            } else {
+                skip("a call on a microphone that isn't the default is noticed",
+                     "needs ffmpeg, and a second microphone that isn't Bluetooth or an iPhone")
+            }
+            // A call can begin without any change in who uses the mic (FaceTime opening after
+            // its call service already had the mic): the tool keeps looking while it has none,
+            // and looks again whenever an app opens or comes forward.
+            tool.debugIgnoreCalls = true
+            tool.refresh()
+            report("with no call found, the tool keeps looking out for one", tool.call == nil && tool.isLookingOut)
+            let beforeLaunch = tool.refreshCount
+            NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didLaunchApplicationNotification, object: NSWorkspace.shared,
+                                                       userInfo: [NSWorkspace.applicationUserInfoKey: NSRunningApplication.current])
+            await pause(0.2)
+            report("an app opening makes the tool look for a call again", tool.refreshCount > beforeLaunch)
+            tool.debugIgnoreCalls = false
+            tool.refresh()
+            if !wasRunning {
+                tool.stop()
+                report("a stopped tool stops looking out for calls", !tool.isLookingOut)
+            }
         } else {
             skip("a process using the mic shows up in the list", "no microphone permission in this process")
         }
@@ -771,6 +896,12 @@ extension SelfTest {
         }
 
         model.media.debugShow(nil)
+        // A real call in progress would outrank everything here, so the meeting tool is off
+        // until the switched-on tools are put back at the end.
+        if settings.enabledTools.contains(center.meeting.id) {
+            settings.enabledTools.removeAll { $0 == center.meeting.id }
+            center.sync()
+        }
         await pause(0.3)
         if center.topActivity == nil {
             settings.hoverOpensHome = true

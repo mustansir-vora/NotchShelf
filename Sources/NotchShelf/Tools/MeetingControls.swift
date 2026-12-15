@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import CoreAudio
+import CoreMediaIO
 import SwiftUI
 
 /// A key press sent to a meeting app.
@@ -9,6 +10,81 @@ struct KeyCombo: Equatable {
     var key: Int
     var flags: CGEventFlags
     var display: String
+}
+
+/// A control in a call app's window, found through Accessibility by its identifier or by the
+/// start of its description.
+struct CallControl: Equatable {
+    var id: String?
+    var label: String?
+    /// A menu item's title, for an item in a menu the steps before it opened.
+    var title: String?
+    /// One of the control's own named actions (such as Stop) to use instead of pressing it.
+    var action: String?
+    /// The kind of control, when another element shares its identifier.
+    var role: String?
+
+    init(id: String, role: String? = nil) {
+        self.id = id
+        self.role = role
+    }
+    init(label: String, action: String? = nil) {
+        self.label = label
+        self.action = action
+    }
+    init(menuItem title: String) { self.title = title }
+
+    func matches(_ element: AXUIElement) -> Bool {
+        let found: Bool
+        if let id { found = (AXHelpers.attribute(element, kAXIdentifierAttribute) as? String) == id }
+        else if let label { found = (AXHelpers.attribute(element, kAXDescriptionAttribute) as? String)?.hasPrefix(label) == true }
+        else if let title { found = AXHelpers.title(element)?.hasPrefix(title) == true }
+        else { found = false }
+        guard found, role == nil || (AXHelpers.attribute(element, kAXRoleAttribute) as? String) == role else { return false }
+        // Text with the same words isn't the control: it must be something that can be pressed,
+        // and offer the named action if one is wanted.
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success, let actions = names as? [String] else { return false }
+        if let action { return actions.contains { $0.hasPrefix("Name:\(action)") } }
+        return actions.contains(kAXPressAction as String)
+    }
+}
+
+/// Something more a call app offers, such as adding people or sharing the screen, shown as a
+/// button in the notch.
+struct MeetingAction: Equatable, Identifiable {
+    var id: String { title }
+    let title: String
+    let symbol: String
+    /// The controls to press in turn, such as More and then Desk View.
+    let steps: [CallControl]
+    /// Ending the call goes back to the app that was in front; the other actions open
+    /// something to finish in the call app, so it stays in front.
+    var endsCall = false
+    /// For something that stays on, like captions: what's in the call window while it's on,
+    /// and the controls that turn it off.
+    var onWhen: CallControl?
+    var offSteps: [CallControl] = []
+    /// When the sign that it's on shows only along with the app's controls (FaceTime's Stop for
+    /// a share): the state is read while this control is there, and otherwise kept as it was.
+    var knownWhen: CallControl?
+    /// What the button says and shows while it's on, when that's an action of its own.
+    var onTitle: String?
+    var onSymbol: String?
+    /// The same control in macOS's Audio and Video Controls panel (the camera in the menu bar
+    /// during a call), which works with no call window and no pointer. The steps are used if
+    /// the panel can't be.
+    var panelControl: CallControl?
+    /// Opens a sheet of about this size over the call window (FaceTime's Add People). The
+    /// window is first moved to the middle of the screen at the sheet's size, so the sheet shows
+    /// on its own, wherever the window was; once the sheet closes, the window goes back as it was.
+    var sheetSize: CGSize?
+    /// The steps open macOS's screen-sharing picker, where NotchShelf picks the whole screen
+    /// straight away. A share started in the app itself is on once something is picked there.
+    var opensSharingPicker = false
+
+    func title(on: Bool) -> String { on ? onTitle ?? title : title }
+    func symbol(on: Bool) -> String { on ? onSymbol ?? symbol + ".fill" : symbol }
 }
 
 /// A video-call app NotchShelf knows how to drive.
@@ -23,6 +99,21 @@ struct MeetingApp: Equatable {
     var cameraMenu: (start: String, stop: String)?
     /// Google Meet runs in a browser tab, found by its window title.
     var inBrowser = false
+    /// System services that carry the app's call sound (their exact bundle IDs). Their use of
+    /// the mic counts as the app's call only while the app is open.
+    var services: [String] = []
+    /// A switch in the call window that turns the camera on and off, for apps with no menu
+    /// item or shortcut for it.
+    var cameraSwitch: CallControl?
+    /// What shows the call window's controls when they're hidden.
+    var revealControls: CallControl?
+    /// The camera switch in macOS's Audio and Video Controls panel, used before the call window.
+    var panelCamera: CallControl?
+    /// More of what the call window offers, shown as buttons in the notch.
+    var actions: [MeetingAction] = []
+
+    var canMute: Bool { mute != nil || muteMenu != nil }
+    var canSwitchCamera: Bool { camera != nil || cameraMenu != nil || cameraSwitch != nil }
 
     /// The icon shown when the app isn't installed: Resources/MeetingIcons/<name>.png, from
     /// each maker's App Store listing. FaceTime is always on the Mac.
@@ -51,7 +142,37 @@ struct MeetingApp: Equatable {
                    camera: KeyCombo(key: kVK_ANSI_V, flags: cmdShift, display: "⌘⇧V")),
         MeetingApp(name: "Discord", bundlePrefixes: ["com.hnc.Discord"],
                    mute: KeyCombo(key: kVK_ANSI_M, flags: cmdShift, display: "⌘⇧M"), camera: nil),
-        MeetingApp(name: "FaceTime", bundlePrefixes: ["com.apple.FaceTime"], mute: nil, camera: nil),
+        // FaceTime's Video menu has Mute (⇧⌘M). The camera switch and the More menu are in the
+        // call window, which shows them only while it's in front. Its calls' sound runs in
+        // avconferenced, not in FaceTime itself.
+        MeetingApp(name: "FaceTime", bundlePrefixes: ["com.apple.FaceTime"],
+                   mute: KeyCombo(key: kVK_ANSI_M, flags: cmdShift, display: "⌘⇧M"), camera: nil,
+                   muteMenu: ("Mute", "Unmute"), services: ["com.apple.avconferenced"],
+                   cameraSwitch: CallControl(id: "toggleVideoButton"),
+                   revealControls: CallControl(id: "ParticipantGridView"),
+                   panelCamera: CallControl(id: "facetime-video-device-toggle", role: "AXCheckBox"),
+                   actions: [
+                       MeetingAction(title: "Add People", symbol: "person.badge.plus",
+                                     steps: [CallControl(id: "More"), CallControl(label: "Add People")],
+                                     panelControl: CallControl(label: "Add"), sheetSize: CGSize(width: 580, height: 640)),
+                       MeetingAction(title: "Desk View", symbol: "rectangle.on.rectangle.angled",
+                                     steps: [CallControl(id: "More"), CallControl(label: "Desk View")],
+                                     panelControl: CallControl(label: "Desk View")),
+                       MeetingAction(title: "Captions", symbol: "captions.bubble",
+                                     steps: [CallControl(id: "More"), CallControl(label: "Live Captions")],
+                                     onWhen: CallControl(id: "CaptionsSourcePickerMenu"),
+                                     offSteps: [CallControl(id: "More"), CallControl(label: "Live Captions", action: "Stop")]),
+                       MeetingAction(title: "Share Screen", symbol: "rectangle.inset.filled.and.person.filled",
+                                     steps: [CallControl(id: "More"), CallControl(label: "Screen Sharing"),
+                                             CallControl(menuItem: "Share My Screen")],
+                                     onWhen: CallControl(id: "stop"), offSteps: [CallControl(id: "stop")],
+                                     knownWhen: CallControl(id: "More"), onTitle: "Stop Sharing",
+                                     onSymbol: "rectangle.badge.xmark",
+                                     panelControl: CallControl(id: "facetime-share-toggle", role: "AXCheckBox"),
+                                     opensSharingPicker: true),
+                       MeetingAction(title: "End", symbol: "phone.down.fill",
+                                     steps: [CallControl(id: "leaveButton")], endsCall: true),
+                   ]),
         MeetingApp(name: "Google Meet",
                    bundlePrefixes: ["com.google.Chrome", "com.apple.Safari", "com.apple.WebKit", "company.thebrowser",
                                     "com.microsoft.edgemac", "com.brave.Browser", "org.mozilla.firefox",
@@ -61,7 +182,7 @@ struct MeetingApp: Equatable {
     ]
 
     static func matching(bundleID: String) -> MeetingApp? {
-        catalogue.first { app in app.bundlePrefixes.contains { bundleID.hasPrefix($0) } }
+        catalogue.first { app in app.bundlePrefixes.contains { bundleID.hasPrefix($0) } || app.services.contains(bundleID) }
     }
 }
 
@@ -72,7 +193,8 @@ enum MicrophoneUsers {
         var bundleID: String
     }
 
-    static func current() -> [User] {
+    /// Core Audio's object for each process that has used sound.
+    static func processObjects() -> [AudioObjectID] {
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
                                                  mScope: kAudioObjectPropertyScopeGlobal,
                                                  mElement: kAudioObjectPropertyElementMain)
@@ -82,7 +204,11 @@ enum MicrophoneUsers {
         var objects = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &objects) == noErr
         else { return [] }
-        return objects.compactMap { object in
+        return objects
+    }
+
+    static func current() -> [User] {
+        processObjects().compactMap { object in
             guard uint32(object, kAudioProcessPropertyIsRunningInput) == 1 else { return nil }
             let pid = pid_t(bitPattern: uint32(object, kAudioProcessPropertyPID) ?? 0)
             return User(pid: pid, bundleID: string(object, kAudioProcessPropertyBundleID) ?? "")
@@ -117,6 +243,42 @@ enum MicrophoneUsers {
     }
 }
 
+/// Whether a camera is running, from Core Media. When a call turns its camera off, the camera
+/// stops, so this is the call's camera state for every app. Nothing is captured.
+enum CameraUse {
+    static func address(_ selector: Int) -> CMIOObjectPropertyAddress {
+        CMIOObjectPropertyAddress(mSelector: CMIOObjectPropertySelector(selector),
+                                  mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+                                  mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain))
+    }
+
+    static func devices() -> [CMIOObjectID] {
+        var address = address(kCMIOHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard CMIOObjectGetPropertyDataSize(CMIOObjectID(kCMIOObjectSystemObject), &address, 0, nil, &size) == noErr,
+              size > 0 else { return [] }
+        var devices = [CMIOObjectID](repeating: 0, count: Int(size) / MemoryLayout<CMIOObjectID>.size)
+        var used: UInt32 = 0
+        guard CMIOObjectGetPropertyData(CMIOObjectID(kCMIOObjectSystemObject), &address, 0, nil, size, &used, &devices) == noErr
+        else { return [] }
+        return devices
+    }
+
+    static func isRunning(_ device: CMIOObjectID) -> Bool {
+        var address = address(kCMIODevicePropertyDeviceIsRunningSomewhere)
+        var value: UInt32 = 0
+        var used: UInt32 = 0
+        return CMIOObjectGetPropertyData(device, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &used, &value) == noErr
+            && value != 0
+    }
+
+    /// Nil when the Mac has no camera.
+    static var isAnyCameraRunning: Bool? {
+        let all = devices()
+        return all.isEmpty ? nil : all.contains(where: isRunning)
+    }
+}
+
 /// Finds and presses menu items, and finds windows by title, through Accessibility.
 enum AXHelpers {
     static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -146,10 +308,135 @@ enum AXHelpers {
         return search(bar as! AXUIElement, depth: 0)
     }
 
+    /// Whether a menu item has a tick beside it.
+    static func isTicked(_ item: AXUIElement) -> Bool {
+        !((attribute(item, kAXMenuItemMarkCharAttribute) as? String) ?? "").isEmpty
+    }
+
     static func windows(pid: pid_t) -> [AXUIElement] {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
         return (attribute(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    }
+
+    static func isMinimized(_ window: AXUIElement) -> Bool {
+        (attribute(window, kAXMinimizedAttribute) as? Bool) == true
+    }
+
+    /// Makes the window the one that takes typing. An app can be in front with none, and some
+    /// (FaceTime) then hide their controls and refuse to minimise.
+    static func makeKey(_ window: AXUIElement) {
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(window, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    }
+
+    /// Brings the window back from the Dock, or sends it there.
+    static func setMinimized(_ window: AXUIElement, _ minimized: Bool) {
+        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, minimized ? kCFBooleanTrue : kCFBooleanFalse)
+    }
+
+    /// Sends the window to the Dock. Some apps, FaceTime among them, only allow it while the
+    /// window is in front and ignore the attribute, so the window's minimise button and then
+    /// the Window menu are the fallbacks. Call it with the app in front.
+    @discardableResult
+    static func minimize(_ window: AXUIElement, pid: pid_t) async -> Bool {
+        func wait() async -> Bool {
+            for _ in 0..<10 where !isMinimized(window) { try? await Task.sleep(nanoseconds: 30_000_000) }
+            return isMinimized(window)
+        }
+        setMinimized(window, true)
+        if await wait() { return true }
+        makeKey(window)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        if let button = attribute(window, kAXMinimizeButtonAttribute), CFGetTypeID(button as CFTypeRef) == AXUIElementGetTypeID(),
+           (attribute(button as! AXUIElement, kAXEnabledAttribute) as? Bool) != false {
+            AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString)
+            if await wait() { return true }
+        }
+        if let item = menuItem(pid: pid, titles: ["Minimise", "Minimize"]),
+           (attribute(item, kAXEnabledAttribute) as? Bool) != false {
+            AXUIElementPerformAction(item, kAXPressAction as CFString)
+            return await wait()
+        }
+        return false
+    }
+
+    /// Presses the element, or calls the named action the control asks for. Named actions
+    /// come as "Name:Stop" followed by details.
+    @discardableResult
+    static func perform(_ control: CallControl, on element: AXUIElement) -> Bool {
+        guard let wanted = control.action else {
+            return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+        }
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success,
+              let action = (names as? [String])?.first(where: { $0.hasPrefix("Name:\(wanted)") }) else { return false }
+        return AXUIElementPerformAction(element, action as CFString) == .success
+    }
+
+    /// Closes any popover or menu left open in the app, such as the menu a pop-up button opens.
+    /// An open menu would hold up every other press in the app.
+    static func closePopovers(in pid: pid_t) {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        var open: [AXUIElement] = []
+        func search(_ element: AXUIElement, depth: Int) {
+            let role = attribute(element, kAXRoleAttribute) as? String
+            if role == "AXMenu" || role == "AXPopover" {
+                open.append(element)
+                if role == "AXMenu" { return }
+            }
+            guard depth < 30, role != "AXMenuBar" else { return }
+            for child in children(element) { search(child, depth: depth + 1) }
+        }
+        for root in children(app) { search(root, depth: 0) }
+        // Innermost first: a menu opened from inside a popover closes before the popover.
+        for element in open.reversed() { AXUIElementPerformAction(element, kAXCancelAction as CFString) }
+    }
+
+    /// The first element in the app's windows (and their popovers) that the control matches.
+    static func find(_ control: CallControl, in pid: pid_t) -> AXUIElement? {
+        func search(_ element: AXUIElement, depth: Int) -> AXUIElement? {
+            if control.matches(element) { return element }
+            guard depth < 30 else { return nil }
+            for child in children(element) {
+                if let found = search(child, depth: depth + 1) { return found }
+            }
+            return nil
+        }
+        // The windows, and any menu open on its own (one a pop-up button opened).
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        let menus = children(app).filter { (attribute($0, kAXRoleAttribute) as? String) == "AXMenu" }
+        for root in windows(pid: pid) + menus {
+            if let found = search(root, depth: 0) { return found }
+        }
+        return nil
+    }
+
+    /// Where the element is on screen, in the same coordinates the pointer uses.
+    static func frame(_ element: AXUIElement) -> CGRect? {
+        var frame = CGRect.zero
+        guard let position = attribute(element, kAXPositionAttribute), let size = attribute(element, kAXSizeAttribute),
+              AXValueGetValue(position as! AXValue, .cgPoint, &frame.origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &frame.size), frame.width > 0, frame.height > 0 else { return nil }
+        return frame
+    }
+
+    /// Moves and sizes a window, in the Dock or hidden too. The position goes first, so the
+    /// new size isn't cut short by the bottom of the screen, and again after, in case the size
+    /// moved it.
+    static func setFrame(_ window: AXUIElement, _ frame: CGRect) {
+        var origin = frame.origin
+        var size = frame.size
+        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &origin)!)
+        AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
+        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &origin)!)
+    }
+
+    /// A sheet open over the window.
+    static func sheet(in window: AXUIElement) -> AXUIElement? {
+        children(window).first { (attribute($0, kAXRoleAttribute) as? String) == "AXSheet" }
     }
 }
 
@@ -161,22 +448,45 @@ final class MeetingTool: NotchTool {
         var app: MeetingApp
         var pid: pid_t
         var started: Date
-        /// Known only for apps whose menus show it.
+        /// Known for apps whose menus show it.
         var muted: Bool?
+        /// From the app's menu, else from whether a camera is running.
         var cameraOn: Bool?
     }
 
     @Published private(set) var call: Call?
+    /// The call app's extras that are on now, such as captions.
+    @Published private(set) var activeActions: Set<String> = []
+    private var expectedActions: (value: Set<String>, until: Date)?
     /// For snapshots: shows a made-up call.
     func debugShow(_ call: Call?) { self.call = call }
     private var timer: Timer?
+    /// While no call is found: looks again every two seconds, in case a call began without
+    /// Core Audio saying so (a call app that already had the mic open, say).
+    private var lookoutTimer: Timer?
+    private var appObservers: [NSObjectProtocol] = []
+    /// For the self-test: as if no call were going on, until set back.
+    var debugIgnoreCalls = false
+    /// Whether the tool is looking out for a call that hasn't been found yet.
+    var isLookingOut: Bool { lookoutTimer != nil }
     private var listener: AudioObjectPropertyListenerBlock?
     private var listenedDevice: AudioObjectID?
+    private var processListListener: AudioObjectPropertyListenerBlock?
+    private var processListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
+    private var cameraListeners: [CMIOObjectID: CMIOObjectPropertyListenerBlock] = [:]
+    /// What a press changes the state to. The button shows it at once and keeps it until the
+    /// app agrees, or for two seconds.
+    private var expectedMuted: (value: Bool, until: Date)?
+    private var expectedCamera: (value: Bool, until: Date)?
+    /// Checks the app's state ten times a second for a few seconds after a press.
+    private var confirmTimer: Timer?
+    /// How many times the list of apps using the mic was checked, for the self-test.
+    private(set) var refreshCount = 0
     private let settings = AppSettings.shared
 
     init() {
         super.init(id: "meeting", title: "Meeting controls", symbol: "video.fill",
-                   summary: "During a Zoom, Teams, Webex, Slack, Discord or Google Meet call, shows mute and camera buttons in the notch.")
+                   summary: "During a Zoom, Teams, Webex, Slack, Discord, FaceTime or Google Meet call, shows mute and camera buttons in the notch.")
     }
 
     override var permissions: [PermissionKind] { [.accessibility] }
@@ -192,13 +502,23 @@ final class MeetingTool: NotchTool {
     override func start() {
         super.start()
         watchMicrophone()
+        watchCameras()
+        watchApps()
         refresh()
     }
 
     override func stop() {
         unwatchMicrophone()
+        unwatchCameras()
+        unwatchApps()
         timer?.invalidate()
         timer = nil
+        lookoutTimer?.invalidate()
+        lookoutTimer = nil
+        confirmTimer?.invalidate()
+        confirmTimer = nil
+        expectedMuted = nil
+        expectedCamera = nil
         call = nil
         super.stop()
     }
@@ -207,57 +527,242 @@ final class MeetingTool: NotchTool {
 
     // MARK: Watching
 
-    /// Core Audio says when the microphone starts or stops being used; only then is the
-    /// list of apps checked, and every few seconds while it's in use.
+    private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    /// Core Audio says when any app starts or stops using a microphone; only then is the list
+    /// of apps checked, and every few seconds during a call. Watching each app, not the
+    /// default microphone, also catches a call on a headset or AirPods, and a call that starts
+    /// while another app already has the mic open.
     private func watchMicrophone() {
-        guard let device = MicrophoneUsers.defaultInputDevice else { return }
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                                                 mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
+        var address = Self.address(kAudioHardwarePropertyProcessObjectList)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            DispatchQueue.main.async {
+                self?.watchProcesses()
+                self?.refresh()
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, block) == noErr {
+            processListListener = block
+            watchProcesses()
+            return
+        }
+        // Without per-app updates, the default microphone starting or stopping will do.
+        guard let device = MicrophoneUsers.defaultInputDevice else { return }
+        var deviceAddress = Self.address(kAudioDevicePropertyDeviceIsRunningSomewhere)
+        let deviceBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             DispatchQueue.main.async { self?.refresh() }
         }
-        if AudioObjectAddPropertyListenerBlock(device, &address, .main, block) == noErr {
-            listener = block
+        if AudioObjectAddPropertyListenerBlock(device, &deviceAddress, .main, deviceBlock) == noErr {
+            listener = deviceBlock
             listenedDevice = device
         }
     }
 
+    /// Listens to each app's "using a microphone" flag, adding apps as they appear.
+    private func watchProcesses() {
+        let objects = Set(MicrophoneUsers.processObjects())
+        for (object, block) in processListeners where !objects.contains(object) {
+            var address = Self.address(kAudioProcessPropertyIsRunningInput)
+            AudioObjectRemovePropertyListenerBlock(object, &address, .main, block)
+            processListeners[object] = nil
+        }
+        for object in objects where processListeners[object] == nil {
+            var address = Self.address(kAudioProcessPropertyIsRunningInput)
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                DispatchQueue.main.async { self?.refresh() }
+            }
+            if AudioObjectAddPropertyListenerBlock(object, &address, .main, block) == noErr {
+                processListeners[object] = block
+            }
+        }
+    }
+
+    /// Apps opening, quitting, coming forward or being unhidden, and the Mac waking, can each
+    /// turn mic use into a call (FaceTime's call sound runs in a system service that counts
+    /// only while FaceTime is open) without any change in who uses the mic: each is a reason to
+    /// look again, at once and once more as the app finishes opening.
+    private func watchApps() {
+        let center = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+                                          NSWorkspace.didActivateApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
+                                          NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification]
+        for name in names {
+            appObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refresh()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        MainActor.assumeIsolated { self?.refresh() }
+                    }
+                }
+            })
+        }
+    }
+
+    private func unwatchApps() {
+        appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        appObservers = []
+    }
+
+    /// Core Media says the moment a camera starts or stops, so the camera button follows a
+    /// call's camera however it was switched.
+    private func watchCameras() {
+        for device in CameraUse.devices() where cameraListeners[device] == nil {
+            var address = CameraUse.address(kCMIODevicePropertyDeviceIsRunningSomewhere)
+            let block: CMIOObjectPropertyListenerBlock = { [weak self] _, _ in
+                DispatchQueue.main.async { self?.refresh() }
+            }
+            if CMIOObjectAddPropertyListenerBlock(device, &address, .main, block) == noErr {
+                cameraListeners[device] = block
+            }
+        }
+    }
+
+    private func unwatchCameras() {
+        for (device, block) in cameraListeners {
+            var address = CameraUse.address(kCMIODevicePropertyDeviceIsRunningSomewhere)
+            CMIOObjectRemovePropertyListenerBlock(device, &address, .main, block)
+        }
+        cameraListeners = [:]
+    }
+
     private func unwatchMicrophone() {
-        guard let device = listenedDevice, let listener else { return }
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                                                 mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        AudioObjectRemovePropertyListenerBlock(device, &address, .main, listener)
-        self.listener = nil
+        if let processListListener {
+            var address = Self.address(kAudioHardwarePropertyProcessObjectList)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, processListListener)
+            self.processListListener = nil
+        }
+        for (object, block) in processListeners {
+            var address = Self.address(kAudioProcessPropertyIsRunningInput)
+            AudioObjectRemovePropertyListenerBlock(object, &address, .main, block)
+        }
+        processListeners = [:]
+        if let device = listenedDevice, let listener {
+            var address = Self.address(kAudioDevicePropertyDeviceIsRunningSomewhere)
+            AudioObjectRemovePropertyListenerBlock(device, &address, .main, listener)
+        }
+        listener = nil
         listenedDevice = nil
     }
 
     func refresh() {
         guard isRunning else { return }
-        let found = Self.detect(users: MicrophoneUsers.current())
+        refreshCount += 1
+        let found = debugIgnoreCalls ? nil : Self.detect(users: MicrophoneUsers.current())
         if let found {
+            lookoutTimer?.invalidate()
+            lookoutTimer = nil
             var next = Call(app: found.app, pid: found.pid, started: call?.app == found.app ? call!.started : Date())
-            if let menu = found.app.muteMenu {
-                if AXHelpers.menuItem(pid: found.pid, titles: [menu.unmute]) != nil { next.muted = true }
-                else if AXHelpers.menuItem(pid: found.pid, titles: [menu.mute]) != nil { next.muted = false }
-            }
-            if let menu = found.app.cameraMenu {
-                if AXHelpers.menuItem(pid: found.pid, titles: [menu.stop]) != nil { next.cameraOn = true }
-                else if AXHelpers.menuItem(pid: found.pid, titles: [menu.start]) != nil { next.cameraOn = false }
-            }
+            let state = Self.menuState(of: found.app, pid: found.pid)
+            next.muted = Self.settle(state.muted, &expectedMuted)
+            next.cameraOn = Self.settle(state.cameraOn ?? CameraUse.isAnyCameraRunning, &expectedCamera)
             if next != call { call = next }
-            if timer == nil {
-                timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.refresh() }
+            var active = Set<String>()
+            for action in found.app.actions {
+                guard let onWhen = action.onWhen else { continue }
+                if let known = action.knownWhen, AXHelpers.find(known, in: found.pid) == nil {
+                    // The app isn't showing whether it's on right now: keep what was known.
+                    if activeActions.contains(action.id) { active.insert(action.id) }
+                } else if AXHelpers.find(onWhen, in: found.pid) != nil {
+                    active.insert(action.id)
                 }
             }
+            if let wanted = expectedActions {
+                if active == wanted.value || Date() > wanted.until { expectedActions = nil } else { active = wanted.value }
+            }
+            if active != activeActions { activeActions = active }
+            if pickerWatch == nil, let sharing = found.app.actions.first(where: \.opensSharingPicker), SharingPicker.window() != nil {
+                // A share being started in the call app itself.
+                watchSharingPicker(for: sharing, pid: found.pid)
+            }
+            if timer == nil {
+                // Once a second, to follow changes made in the call app itself.
+                let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refresh() }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                self.timer = timer
+            }
         } else {
-            call = nil
+            if call != nil { call = nil }
             timer?.invalidate()
             timer = nil
+            if lookoutTimer == nil {
+                // Every two seconds until a call is found; a few Core Audio and window-list reads.
+                let lookout = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        // Apps or cameras that appeared without a word are watched from now on.
+                        if self.processListListener != nil { self.watchProcesses() }
+                        self.watchCameras()
+                        self.refresh()
+                    }
+                }
+                lookout.tolerance = 0.5
+                RunLoop.main.add(lookout, forMode: .common)
+                lookoutTimer = lookout
+            }
+            expectedMuted = nil
+            expectedCamera = nil
+            expectedActions = nil
+            if !activeActions.isEmpty { activeActions = [] }
         }
         updateActivity()
+    }
+
+    /// The state to show: what the app says, unless a press is still on its way to it.
+    static func settle(_ actual: Bool?, _ expected: inout (value: Bool, until: Date)?) -> Bool? {
+        guard let wanted = expected else { return actual }
+        if actual == wanted.value || Date() > wanted.until {
+            expected = nil
+            return actual
+        }
+        return wanted.value
+    }
+
+    /// Shows the pressed state at once, then checks ten times a second until the app agrees.
+    private func expect(muted: Bool? = nil, cameraOn: Bool? = nil) {
+        guard var next = call else { return }
+        if let muted {
+            expectedMuted = (muted, Date().addingTimeInterval(2))
+            next.muted = muted
+        }
+        if let cameraOn {
+            expectedCamera = (cameraOn, Date().addingTimeInterval(2.5))
+            next.cameraOn = cameraOn
+        }
+        call = next
+        updateActivity()
+        confirmTimer?.invalidate()
+        let started = Date()
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { return timer.invalidate() }
+                self.refresh()
+                let waiting = self.expectedMuted != nil || self.expectedCamera != nil || self.expectedActions != nil
+                if !waiting || Date().timeIntervalSince(started) > 3 { timer.invalidate() }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        confirmTimer = timer
+    }
+
+    /// Whether the call is muted and the camera is on, for apps whose menus say so.
+    static func menuState(of app: MeetingApp, pid: pid_t) -> (muted: Bool?, cameraOn: Bool?) {
+        var muted: Bool?
+        var cameraOn: Bool?
+        if let menu = app.muteMenu {
+            if AXHelpers.menuItem(pid: pid, titles: [menu.unmute]) != nil { muted = true }
+            // Some apps keep the item's name and tick it instead.
+            else if let item = AXHelpers.menuItem(pid: pid, titles: [menu.mute]) { muted = AXHelpers.isTicked(item) }
+        }
+        if let menu = app.cameraMenu {
+            if AXHelpers.menuItem(pid: pid, titles: [menu.stop]) != nil { cameraOn = true }
+            else if AXHelpers.menuItem(pid: pid, titles: [menu.start]) != nil { cameraOn = false }
+        }
+        return (muted, cameraOn)
     }
 
     /// The call among the apps using the microphone. A browser counts only when one of its
@@ -274,6 +779,7 @@ final class MeetingTool: NotchTool {
                 guard let id = $0.bundleIdentifier else { return false }
                 return app.bundlePrefixes.contains { id.hasPrefix($0) } && $0.activationPolicy == .regular
             }
+            if owner == nil && app.services.contains(user.bundleID) { continue }
             return (app, owner?.processIdentifier ?? user.pid)
         }
         return nil
@@ -301,12 +807,15 @@ final class MeetingTool: NotchTool {
     func toggleMute() {
         guard let call else { return }
         if let menu = call.app.muteMenu,
-           let item = AXHelpers.menuItem(pid: call.pid, titles: [menu.mute, menu.unmute]) {
-            AXUIElementPerformAction(item, kAXPressAction as CFString)
+           let item = AXHelpers.menuItem(pid: call.pid, titles: [menu.mute, menu.unmute]),
+           AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+            // Pressed in the menu, wherever the app's window is.
         } else if let combo = call.app.mute {
             Task { await Self.send(combo, to: call.pid, window: call.app.inBrowser ? Self.meetWindow(pid: call.pid) : nil) }
+        } else {
+            return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.refresh() }
+        expect(muted: call.muted.map { !$0 })
     }
 
     func toggleCamera() {
@@ -314,19 +823,362 @@ final class MeetingTool: NotchTool {
         if let menu = call.app.cameraMenu,
            let item = AXHelpers.menuItem(pid: call.pid, titles: [menu.start, menu.stop]) {
             AXUIElementPerformAction(item, kAXPressAction as CFString)
+        } else if let control = call.app.cameraSwitch {
+            let panel = call.app.panelCamera
+            Task {
+                if let panel, await CallPanel.press(panel) { return }
+                await Self.press([control], in: call.pid, reveal: call.app.revealControls, returnFocus: true)
+            }
         } else if let combo = call.app.camera {
             Task { await Self.send(combo, to: call.pid, window: call.app.inBrowser ? Self.meetWindow(pid: call.pid) : nil) }
+        } else {
+            return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.refresh() }
+        expect(cameraOn: call.cameraOn.map { !$0 })
+    }
+
+    /// Adds people, shares the screen and so on: in macOS's Audio and Video Controls panel
+    /// where the button is there, else in the call app's own window. Something
+    /// that's on, like captions, is turned off instead, without leaving the app in front.
+    func perform(_ action: MeetingAction) {
+        guard let call else { return }
+        if let size = action.sheetSize {
+            Task { await presentSheet(action, size: size, call: call) }
+            return
+        }
+        let turningOff = action.onWhen != nil && activeActions.contains(action.id)
+        let sharing = action.opensSharingPicker && !turningOff
+        if action.onWhen != nil {
+            var next = activeActions
+            if turningOff { next.remove(action.id) } else { next.insert(action.id) }
+            // A share takes a moment longer: FaceTime asks macOS's picker first.
+            expectedActions = (next, Date().addingTimeInterval(sharing ? 5 : 3))
+            activeActions = next
+            expect()
+        }
+        Task {
+            let pressed: Bool
+            let front = NSWorkspace.shared.frontmostApplication
+            if let panel = action.panelControl, await CallPanel.press(panel, restoreFocus: !sharing) {
+                // Pressed in macOS's own panel: no call window, no pointer.
+                self.lastRoute = "panel"
+                pressed = sharing ? await SharingPicker.shareEntireScreen() : true
+                if sharing { await CallPanel.giveFocusBack(to: front) }
+            } else {
+                self.lastRoute = "window"
+                // Sharing picks the whole screen in the picker and then puts everything back as
+                // it was, so you stay in your app while your screen is shared.
+                pressed = await Self.press(turningOff ? action.offSteps : action.steps, in: call.pid,
+                                           reveal: call.app.revealControls,
+                                           returnFocus: action.endsCall || turningOff || sharing,
+                                           finish: sharing ? { await SharingPicker.shareEntireScreen() } : nil)
+            }
+            if turningOff { AXHelpers.closePopovers(in: call.pid) }
+            if action.endsCall { self.refresh() }
+            if sharing && !pressed {
+                self.expectedActions = nil
+                self.activeActions.remove(action.id)
+                // The picker is still open if the whole screen couldn't be picked: what you
+                // pick there yourself shows here.
+                if SharingPicker.window() != nil { self.watchSharingPicker(for: action, pid: call.pid) }
+            }
+        }
+    }
+
+    private var pickerWatch: Task<Void, Never>?
+    private var sheetWatch: Task<Void, Never>?
+
+    /// Opens the action's sheet (Add People) on its own in the middle of the screen: the call
+    /// window is moved there at the sheet's size first, even from the Dock or hidden, so nothing
+    /// but the sheet shows. Once the sheet closes, the window goes back where it was, as it was.
+    private func presentSheet(_ action: MeetingAction, size: CGSize, call: Call) async {
+        let pid = call.pid
+        guard AXIsProcessTrusted(), let window = AXHelpers.windows(pid: pid).first, let original = AXHelpers.frame(window) else { return }
+        if sheetWatch != nil, AXHelpers.sheet(in: window) != nil {
+            // Already open: bring it back to the front.
+            Self.activate(pid)
+            return
+        }
+        // As things are now, before macOS's panel brings the app forward.
+        let previous = Self.frontApp(other: pid)
+        let wasHidden = NSRunningApplication(processIdentifier: pid)?.isHidden ?? false
+        let reveal = call.app.revealControls
+        func putBack(_ shown: Shown?) async {
+            for window in shown?.minimized ?? [] { await Self.minimize(window, pid: pid, reveal: reveal) }
+            AXHelpers.setFrame(window, original)
+            if let previous { Self.activate(previous.processIdentifier) }
+            if wasHidden { NSRunningApplication(processIdentifier: pid)?.hide() }
+        }
+        let screen = NSScreen.screens.first?.frame ?? .zero
+        func centred(_ size: CGSize) -> CGRect {
+            CGRect(x: (screen.width - size.width) / 2, y: (screen.height - size.height) / 2, width: size.width, height: size.height)
+        }
+        AXHelpers.setFrame(window, centred(size))
+        // Opened through macOS's panel while the window may still be in the Dock, so it comes
+        // back with the sheet already on it.
+        var pressed = false
+        if let panel = action.panelControl {
+            pressed = await CallPanel.press(panel, restoreFocus: false)
+            lastRoute = "panel"
+        }
+        guard let shown = await Self.bringForward(pid) else {
+            await putBack(nil)
+            return
+        }
+        var sheet = await Self.sheet(in: window, within: pressed ? 2 : 0)
+        if sheet == nil {
+            lastRoute = "window"
+            if await Self.press(action.steps, in: pid, reveal: call.app.revealControls, returnFocus: false) {
+                sheet = await Self.sheet(in: window, within: 2)
+            }
+        }
+        guard let sheet else {
+            await putBack(shown)
+            return
+        }
+        if let actual = AXHelpers.frame(sheet)?.size, abs(actual.width - size.width) > 1 || abs(actual.height - size.height) > 1 {
+            AXHelpers.setFrame(window, centred(actual))
+        }
+        Self.activate(pid)
+        sheetWatch = Task { @MainActor [weak self] in
+            let giveUp = Date().addingTimeInterval(3600)
+            while Date() < giveUp, NSRunningApplication(processIdentifier: pid) != nil, AXHelpers.sheet(in: window) != nil {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            if Date() < giveUp { await putBack(shown) }
+            self?.sheetWatch = nil
+        }
+    }
+
+    private static func sheet(in window: AXUIElement, within seconds: Double) async -> AXUIElement? {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if let sheet = AXHelpers.sheet(in: window) { return sheet }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        } while Date() < deadline
+        return nil
+    }
+    /// How the last button reached the call: "panel" or "window". For the tests.
+    private(set) var lastRoute = ""
+
+    /// Follows the screen-sharing picker the press opened: picking a window or the screen
+    /// there starts the share, so the button turns into Stop Sharing.
+    private func watchSharingPicker(for action: MeetingAction, pid: pid_t) {
+        pickerWatch?.cancel()
+        pickerWatch = Task { @MainActor [weak self] in
+            let shared = await SharingPicker.outcome()
+            guard let self, !Task.isCancelled else { return }
+            self.pickerWatch = nil
+            guard shared, self.call?.pid == pid else { return }
+            var next = self.activeActions
+            next.insert(action.id)
+            self.expectedActions = nil
+            self.activeActions = next
+        }
+    }
+
+    /// Brings the app forward, because some apps (FaceTime) show their call controls only in
+    /// the window in front, then presses each control in turn: More, say, then an item in it.
+    /// Goes back to the app that was in front if `returnFocus` is set or a control wasn't
+    /// found. Returns whether every control was pressed.
+    @discardableResult
+    static func press(_ steps: [CallControl], in pid: pid_t, reveal: CallControl?, returnFocus: Bool,
+                      finish: (() async -> Bool)? = nil) async -> Bool {
+        guard AXIsProcessTrusted(), let shown = await bringForward(pid) else { return false }
+        var pressed = true
+        var pointerWasAt: CGPoint?
+        let notch = AppModel.shared.notch
+        for (index, step) in steps.enumerated() {
+            // A menu already open from before: go straight to the item in it.
+            if index + 1 < steps.count, AXHelpers.find(steps[index + 1], in: pid) != nil { continue }
+            // The first control gets a moment to appear: longer while a window comes back from
+            // the Dock, since the pointer can only show the controls once it's in place.
+            let wait = index > 0 ? 1.2 : !shown.minimized.isEmpty ? 0.25 : shown.restored ? 0.15 : 0.1
+            var element = await find(step, in: pid, within: wait)
+            if element == nil, index == 0, let reveal {
+                // FaceTime shows its controls only while the pointer is over the call, so the
+                // pointer goes there until the presses are done, with the notch held open. It
+                // moves a little now and then, in case the window was still settling.
+                notch.lockInteraction()
+                pointerWasAt = pointerOver(reveal, in: pid)
+                if pointerWasAt == nil {
+                    notch.unlockInteraction()
+                } else {
+                    let deadline = Date().addingTimeInterval(1.5)
+                    var nudges = 0
+                    while element == nil && Date() < deadline {
+                        element = await find(step, in: pid, within: 0.15)
+                        if element == nil {
+                            nudges += 1
+                            _ = pointerOver(reveal, in: pid, offset: nudges.isMultiple(of: 2) ? 0 : 6)
+                        }
+                    }
+                }
+            }
+            guard let element, AXHelpers.perform(step, on: element) else {
+                pressed = false
+                break
+            }
+        }
+        // What's left to do once the controls are pressed (picking the whole screen). If it
+        // can't be done, the app stays in front to finish there.
+        var finished = true
+        if pressed, let finish { finished = await finish() }
+        if (returnFocus && finished) || !pressed {
+            // Before the pointer leaves: FaceTime only lets its window be minimised while its
+            // controls show.
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            await putBack(shown, pid: pid, reveal: reveal)
+        }
+        if let pointerWasAt {
+            movePointer(to: pointerWasAt)
+            notch.unlockInteraction()
+        }
+        return pressed && finished
+    }
+
+    /// Sends the call window back to the Dock, showing the app's controls with the pointer
+    /// first if the app won't minimise without them.
+    @discardableResult
+    static func minimize(_ window: AXUIElement, pid: pid_t, reveal: CallControl?) async -> Bool {
+        if await AXHelpers.minimize(window, pid: pid) { return true }
+        guard let reveal else { return false }
+        let notch = AppModel.shared.notch
+        notch.lockInteraction()
+        defer { notch.unlockInteraction() }
+        guard let was = pointerOver(reveal, in: pid) else { return false }
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let done = await AXHelpers.minimize(window, pid: pid)
+        movePointer(to: was)
+        return done
+    }
+
+    /// Moves the pointer over the middle of the control (the call area), which is what shows
+    /// some apps' call controls. Returns where the pointer was, to put it back.
+    @discardableResult
+    static func pointerOver(_ control: CallControl, in pid: pid_t, offset: CGFloat = 0) -> CGPoint? {
+        guard let element = AXHelpers.find(control, in: pid), let frame = AXHelpers.frame(element),
+              let was = CGEvent(source: nil)?.location else { return nil }
+        // Two small moves, so the app sees the pointer arrive and then move over it.
+        movePointer(to: CGPoint(x: frame.midX + offset, y: frame.midY + offset))
+        movePointer(to: CGPoint(x: frame.midX + offset + 3, y: frame.midY + offset + 3))
+        return was
+    }
+
+    static func movePointer(to point: CGPoint) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
+            .post(tap: .cghidEventTap)
+    }
+
+    /// What bringing a call app forward changed, so it can be put back.
+    struct Shown {
+        var previous: NSRunningApplication?
+        var wasHidden = false
+        var minimized: [AXUIElement] = []
+        /// A window came back from the Dock, was reopened or unhidden, so its controls may
+        /// take a moment to appear.
+        var restored: Bool { wasHidden || reopened || !minimized.isEmpty }
+        var reopened = false
+    }
+
+    /// Brings the app's call window to the front, wherever it is: behind other windows,
+    /// minimised in the Dock, hidden, or closed. The app comes forward through Accessibility,
+    /// which works from the background where asking macOS to switch apps can be refused.
+    static func bringForward(_ pid: pid_t) async -> Shown? {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+        var shown = Shown(previous: frontApp(other: pid))
+        if app.isHidden {
+            shown.wasHidden = true
+            app.unhide()
+            for _ in 0..<20 where app.isHidden { try? await Task.sleep(nanoseconds: 20_000_000) }
+        }
+        var windows = AXHelpers.windows(pid: pid)
+        if windows.isEmpty, let url = app.bundleURL {
+            // The window was closed during the call: opening the app again shows it.
+            shown.reopened = true
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            for _ in 0..<40 where windows.isEmpty {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                windows = AXHelpers.windows(pid: pid)
+            }
+        }
+        let open = windows.filter { !AXHelpers.isMinimized($0) }
+        if open.isEmpty {
+            for window in windows where AXHelpers.isMinimized(window) {
+                AXHelpers.setMinimized(window, false)
+                shown.minimized.append(window)
+            }
+        }
+        activate(pid)
+        if let window = open.first ?? shown.minimized.first ?? windows.first {
+            AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+            AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+            AXHelpers.makeKey(window)
+        }
+        for _ in 0..<30 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+        return shown
+    }
+
+    /// The app the person is using, other than the call app: the app in front, or when that's
+    /// something of the system's (Control Centre after the screen-sharing picker, say), the app
+    /// that owns the frontmost ordinary window.
+    static func frontApp(other pid: pid_t) -> NSRunningApplication? {
+        func usable(_ app: NSRunningApplication?) -> Bool {
+            guard let app else { return false }
+            return app.processIdentifier != pid && app.activationPolicy == .regular
+                && app.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        if usable(front) { return front }
+        if front?.processIdentifier == pid { return nil }
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for window in windows where (window[kCGWindowLayer as String] as? Int) == 0 {
+            guard let owner = window[kCGWindowOwnerPID as String] as? pid_t else { continue }
+            let app = NSRunningApplication(processIdentifier: owner)
+            if usable(app) { return app }
+        }
+        return nil
+    }
+
+    /// Puts back what `bringForward` changed: the call window returns to the Dock while its
+    /// app is still in front (the only time some apps allow it), the app that was in front
+    /// comes back, and an app that was hidden hides again.
+    static func putBack(_ shown: Shown, pid: pid_t, reveal: CallControl? = nil) async {
+        for window in shown.minimized { await minimize(window, pid: pid, reveal: reveal) }
+        if let previous = shown.previous { activate(previous.processIdentifier) }
+        if shown.wasHidden { NSRunningApplication(processIdentifier: pid)?.hide() }
+    }
+
+    /// Makes the app the one in front. Accessibility does this even from the background;
+    /// asking macOS too covers apps that don't answer it.
+    static func activate(_ pid: pid_t) {
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.5)
+        AXUIElementSetAttributeValue(element, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        NSRunningApplication(processIdentifier: pid)?.activate()
+    }
+
+    private static func find(_ control: CallControl, in pid: pid_t, within seconds: Double) async -> AXUIElement? {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if let element = AXHelpers.find(control, in: pid) { return element }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        } while Date() < deadline
+        return nil
     }
 
     /// Brings the app (and the right window) forward, presses the keys, then goes back to
     /// the app that was in front. Returns false if the app couldn't be brought forward.
     @discardableResult
     static func send(_ combo: KeyCombo, to pid: pid_t, window: AXUIElement? = nil) async -> Bool {
-        guard AXIsProcessTrusted(), let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        guard AXIsProcessTrusted(), NSRunningApplication(processIdentifier: pid) != nil else { return false }
         let previous = NSWorkspace.shared.frontmostApplication
-        app.activate()
+        activate(pid)
         if let window { AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
         for _ in 0..<20 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
             try? await Task.sleep(nanoseconds: 30_000_000)
@@ -341,13 +1193,13 @@ final class MeetingTool: NotchTool {
         down?.post(tap: .cghidEventTap)
         up?.post(tap: .cghidEventTap)
         try? await Task.sleep(nanoseconds: 150_000_000)
-        if let previous, previous.processIdentifier != pid { previous.activate() }
+        if let previous, previous.processIdentifier != pid { activate(previous.processIdentifier) }
         return true
     }
 
     private func updateActivity() {
         guard let call else {
-            liveActivity = nil
+            if liveActivity != nil { liveActivity = nil }
             return
         }
         let mic: LiveActivity.Piece = call.muted == true
@@ -355,7 +1207,7 @@ final class MeetingTool: NotchTool {
             : .symbol("mic.fill", .white.opacity(0.9))
         liveActivity = LiveActivity(toolID: id, priority: ActivityPriority.call,
                                     leading: .symbol(call.app.inBrowser || call.app.name == "FaceTime" ? "video.fill" : "phone.fill", .green),
-                                    trailing: mic, handlesClick: settings.meetingClickToMute && call.app.mute != nil)
+                                    trailing: mic, handlesClick: settings.meetingClickToMute && call.app.canMute)
     }
 
     override func liveActivityClicked() { toggleMute() }
@@ -372,8 +1224,248 @@ private struct MeetingSettings: View {
         Toggle("Click the notch during a call to mute or unmute", isOn: $settings.meetingClickToMute)
         LabeledContent("Mute or unmute") { ShortcutRecorder(actionID: "meeting.mute") }
         LabeledContent("Camera on or off") { ShortcutRecorder(actionID: "meeting.camera") }
-        Text("The buttons press each app's own shortcut, so they follow the app's settings. Google Meet's tab must be the one showing in its browser window.")
+        Text("The buttons use each app's own menus, shortcuts and call controls, so they follow the app's settings. For FaceTime, the camera, Add People, Desk View and Share Screen use macOS's Audio and Video Controls in the menu bar, so FaceTime can stay in the Dock or behind your windows; Add People comes up on its own in the middle of the screen. Share Screen shares your whole screen straight away and turns into Stop Sharing. Captions and End need FaceTime's own controls, which show only under the pointer, so the pointer visits its window for a moment and comes straight back. Google Meet's tab must be the one showing in its browser window.")
             .font(.caption)
             .foregroundStyle(.secondary)
+    }
+}
+
+/// macOS's "Share a Window or Entire Screen" picker, which Control Centre shows when a call
+/// app asks to share the screen.
+@MainActor
+enum SharingPicker {
+    static func window() -> AXUIElement? {
+        guard let centre = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter").first
+        else { return nil }
+        let app = AXUIElementCreateApplication(centre.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.3)
+        return AXHelpers.children(app).first {
+            (AXHelpers.attribute($0, kAXDescriptionAttribute) as? String) == "Shared Content Picker Controls"
+        }
+    }
+
+    /// The picker's button that shares the whole main display: "Share Built-in Retina
+    /// Display" on a MacBook.
+    static func entireScreenButton(in picker: AXUIElement) -> AXUIElement? {
+        var found: [(element: AXUIElement, label: String)] = []
+        func search(_ element: AXUIElement, depth: Int) {
+            if (AXHelpers.attribute(element, kAXRoleAttribute) as? String) == "AXButton",
+               let label = (AXHelpers.attribute(element, kAXDescriptionAttribute) as? String) ?? AXHelpers.title(element),
+               label.hasPrefix("Share "), !label.localizedCaseInsensitiveContains("window") {
+                found.append((element, label))
+            }
+            guard depth < 8 else { return }
+            for child in AXHelpers.children(element) { search(child, depth: depth + 1) }
+        }
+        search(picker, depth: 0)
+        let main = NSScreen.screens.first?.localizedName
+        return found.first(where: { main != nil && $0.label == "Share \(main!)" })?.element
+            ?? found.first(where: { $0.label.localizedCaseInsensitiveContains("entire screen") })?.element
+            ?? (found.count == 1 ? found.first?.element : nil)
+    }
+
+    /// For the tests: picks the test's own empty window in the picker instead of the screen.
+    static var testPick: (() async -> Void)?
+
+    /// Waits for the picker and picks the whole main display in it, with no pointer. True once
+    /// the picker has closed with the screen picked.
+    static func shareEntireScreen() async -> Bool {
+        func wait() async { try? await Task.sleep(nanoseconds: 20_000_000) }
+        var picker = window()
+        let opened = Date().addingTimeInterval(3)
+        while picker == nil && Date() < opened {
+            await wait()
+            picker = window()
+        }
+        guard let picker else { return false }
+        if let testPick {
+            await testPick()
+            for _ in 0..<150 where window() != nil { await wait() }
+            return window() == nil
+        }
+        var button = entireScreenButton(in: picker)
+        let ready = Date().addingTimeInterval(1.5)
+        while button == nil && Date() < ready {
+            await wait()
+            button = entireScreenButton(in: picker)
+        }
+        guard let button else { return false }
+        // The picker may take a moment to take a choice: press again until it closes.
+        let deadline = Date().addingTimeInterval(2.5)
+        while Date() < deadline {
+            AXUIElementPerformAction(button, kAXPressAction as CFString)
+            for _ in 0..<12 {
+                if window() == nil { return true }
+                await wait()
+            }
+        }
+        return window() == nil
+    }
+
+    /// The picker's Cancel button.
+    static func cancelButton(in picker: AXUIElement) -> AXUIElement? {
+        func search(_ element: AXUIElement, depth: Int) -> AXUIElement? {
+            if (AXHelpers.attribute(element, kAXRoleAttribute) as? String) == "AXButton",
+               [kAXDescriptionAttribute, kAXTitleAttribute].contains(where: { (AXHelpers.attribute(element, $0) as? String) == "Cancel" }) {
+                return element
+            }
+            guard depth < 8 else { return nil }
+            for child in AXHelpers.children(element) {
+                if let found = search(child, depth: depth + 1) { return found }
+            }
+            return nil
+        }
+        return search(picker, depth: 0)
+    }
+
+    /// What happened at the picker last opened: waits for it to open and close again. True if
+    /// it closed just after a click anywhere but its Cancel button, which is picking a window or
+    /// the screen; false after Cancel or Escape, or if no picker opened.
+    static func outcome() async -> Bool {
+        var picker = window()
+        for _ in 0..<30 where picker == nil {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            picker = window()
+        }
+        guard picker != nil else { return false }
+        final class Seen {
+            var click: (point: CGPoint, at: Date)?
+            var escaped = false
+        }
+        let seen = Seen()
+        let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { event in
+            if event.type == .keyDown {
+                if event.keyCode == 53 { seen.escaped = true }
+            } else if let point = event.cgEvent?.location {
+                seen.click = (point, Date())
+            }
+        }
+        defer { if let monitor { NSEvent.removeMonitor(monitor) } }
+        var cancelFrame: CGRect?
+        let deadline = Date().addingTimeInterval(600)
+        while let open = window(), Date() < deadline {
+            if cancelFrame == nil { cancelFrame = cancelButton(in: open).flatMap(AXHelpers.frame) }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard !seen.escaped, let click = seen.click, Date().timeIntervalSince(click.at) < 3 else { return false }
+        return !(cancelFrame?.insetBy(dx: -2, dy: -2).contains(click.point) ?? false)
+    }
+}
+
+/// macOS's Audio and Video Controls panel: the camera in the menu bar during a call, which
+/// opens a Control Centre panel with the call app's own switches (camera, microphone, screen
+/// sharing, adding people, Desk View). Pressing them there needs no call window and no pointer.
+@MainActor
+enum CallPanel {
+    private static var queue: Task<Bool, Never>?
+
+    /// The menu-bar item. macOS 26 and later keep it in MenuBarAgent, earlier ones in Control
+    /// Centre.
+    static func menuExtra() -> AXUIElement? {
+        for bundle in ["com.apple.MenuBarAgent", "com.apple.controlcenter"] {
+            guard let process = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first else { continue }
+            let app = AXUIElementCreateApplication(process.processIdentifier)
+            AXUIElementSetMessagingTimeout(app, 0.5)
+            guard let bar = AXHelpers.attribute(app, "AXExtrasMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID() else { continue }
+            if let item = search(bar as! AXUIElement, depth: 0, where: {
+                (AXHelpers.attribute($0, kAXIdentifierAttribute) as? String) == "com.apple.menuextra.audiovideo"
+            }) { return item }
+        }
+        return nil
+    }
+
+    /// The control in the open panel.
+    static func find(_ control: CallControl) -> AXUIElement? {
+        guard let centre = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter").first
+        else { return nil }
+        let app = AXUIElementCreateApplication(centre.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        for window in AXHelpers.children(app) where (AXHelpers.attribute(window, kAXRoleAttribute) as? String) == "AXWindow" {
+            if let found = search(window, depth: 0, where: control.matches) { return found }
+        }
+        return nil
+    }
+
+    /// Opens the panel, presses the control and closes the panel again. Presses wait their
+    /// turn, so quick presses don't open the panel over each other. False if the panel or the
+    /// control isn't there.
+    /// `restoreFocus` false leaves handing the keyboard back to the caller, for a press that
+    /// opens something more in Control Centre (the sharing picker).
+    static func press(_ control: CallControl, restoreFocus: Bool = true) async -> Bool {
+        let previous = queue
+        let task = Task { @MainActor () -> Bool in
+            _ = await previous?.value
+            return await run(control, restoreFocus: restoreFocus)
+        }
+        queue = task
+        return await task.value
+    }
+
+    private static func run(_ control: CallControl, restoreFocus: Bool) async -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let front = NSWorkspace.shared.frontmostApplication
+        defer { if restoreFocus { Task { await giveFocusBack(to: front) } } }
+        var element = find(control)
+        var opened = false
+        if element == nil {
+            guard let extra = menuExtra(), AXUIElementPerformAction(extra, kAXPressAction as CFString) == .success else { return false }
+            opened = true
+            let deadline = Date().addingTimeInterval(1.5)
+            while element == nil && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                element = find(control)
+            }
+        }
+        let pressed = element.map { AXUIElementPerformAction($0, kAXPressAction as CFString) == .success } ?? false
+        if opened { await close(control) }
+        return pressed
+    }
+
+    /// Closes the panel if it's still open (some switches close it themselves).
+    private static func close(_ control: CallControl) async {
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        guard find(control) != nil || panelIsOpen(), let extra = menuExtra() else { return }
+        AXUIElementPerformAction(extra, kAXPressAction as CFString)
+        for _ in 0..<25 where panelIsOpen() { try? await Task.sleep(nanoseconds: 20_000_000) }
+    }
+
+    /// The panel (and the sharing picker) leave Control Centre as the active app: hands the
+    /// keyboard back to the app you were in, unless something else came forward meanwhile
+    /// (FaceTime, to add people).
+    static func giveFocusBack(to app: NSRunningApplication?) async {
+        let own = ProcessInfo.processInfo.processIdentifier
+        guard let app, app.bundleIdentifier != "com.apple.controlcenter", app.processIdentifier != own else { return }
+        // For a moment, since macOS can hand the focus on once more after the panel or picker
+        // closes: to Control Centre or to NotchShelf itself, neither of which you were using.
+        var activations = 0
+        for _ in 0..<27 {
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            guard let now = NSWorkspace.shared.frontmostApplication, now.processIdentifier != app.processIdentifier else { continue }
+            if (now.bundleIdentifier == "com.apple.controlcenter" || now.processIdentifier == own) && activations < 3 {
+                MeetingTool.activate(app.processIdentifier)
+                activations += 1
+            }
+        }
+    }
+
+    /// Whether Control Centre shows a call panel: one with the call app's switches.
+    static func panelIsOpen() -> Bool {
+        guard let centre = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter").first
+        else { return false }
+        let app = AXUIElementCreateApplication(centre.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        return AXHelpers.children(app).contains { window in
+            (AXHelpers.attribute(window, kAXRoleAttribute) as? String) == "AXWindow"
+                && search(window, depth: 0, where: { (AXHelpers.attribute($0, kAXIdentifierAttribute) as? String)?.hasSuffix("-device-toggle") == true }) != nil
+        }
+    }
+
+    private static func search(_ element: AXUIElement, depth: Int, where match: (AXUIElement) -> Bool) -> AXUIElement? {
+        if match(element) { return element }
+        guard depth < 10 else { return nil }
+        for child in AXHelpers.children(element) where (AXHelpers.attribute(child, kAXRoleAttribute) as? String) != "AXMenuBar" {
+            if let found = search(child, depth: depth + 1, where: match) { return found }
+        }
+        return nil
     }
 }
