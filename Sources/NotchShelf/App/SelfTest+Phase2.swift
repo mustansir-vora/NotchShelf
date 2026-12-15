@@ -585,6 +585,20 @@ final class MockLyricsProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Self.seen.append(request.url!)
+        // A body sent with the request arrives here as a stream: read back into the request.
+        var request = self.request
+        if request.httpBody == nil, let stream = request.httpBodyStream {
+            var body = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            stream.open()
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                guard count > 0 else { break }
+                body.append(buffer, count: count)
+            }
+            stream.close()
+            request.httpBody = body
+        }
         let (status, data) = Self.handler?(request) ?? (404, Data())
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -598,7 +612,213 @@ extension SelfTest {
     static func lyricsAndMeetingTests() async {
         lrcTests()
         await lyricsLookupTests()
+        await youTubeMusicLyricsTests()
         await meetingTests()
+    }
+
+    /// What's playing right now: whether it's YouTube Music, the video its page shows, and the
+    /// lyrics the tool finds for it, asked afresh. The song's title isn't printed.
+    static func lyricsLiveTests() async {
+        let media = AppModel.shared.media
+        if media.info == nil { media.start() }
+        for _ in 0..<40 where media.info?.title.isEmpty ?? true { await pause(0.1) }
+        guard let info = media.info, !info.title.isEmpty else { return skip("lyrics for what's playing", "nothing is playing") }
+        let isYouTube = MusicApps.isYouTubeMusic(bundleID: info.bundleID)
+        let video = YouTubeMusicPage.videoID(bundleID: info.bundleID)
+        print("SELFTEST NOTE player \(info.bundleID), YouTube Music \(isYouTube), page video \(video == nil ? "not found" : "found"), playing \(info.isPlaying)")
+        let song = LyricsClient.Song(title: info.title, artist: info.artist, album: info.album, duration: info.duration, player: info.bundleID)
+        if isYouTube || video != nil {
+            do {
+                if let video, let track = try await YouTubeMusicLyrics().watch(video) {
+                    report("the video YouTube Music's page shows is the song playing", YouTubeMusicLyrics.isSame(track, as: song),
+                           track.lyricsID == nil ? "it has no lyrics" : "it has lyrics")
+                }
+                let started = Date()
+                let record = try await YouTubeMusicLyrics().fetch(song, videoID: video)
+                report("YouTube Music has lyrics for what's playing", record.found,
+                       String(format: "%d timed lines, plain %@, %@, %.1f s", record.synced.count, record.plain.isEmpty ? "no" : "yes",
+                              record.source ?? "-", Date().timeIntervalSince(started)))
+            } catch {
+                report("YouTube Music answers", false, error.localizedDescription)
+            }
+        }
+        // The tool itself, with a cache of its own so nothing it already knows is used.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("NotchShelfLyricsLive-\(UUID().uuidString.prefix(6))")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let tool = LyricsTool()
+        tool.cache = LyricsCache(folder: folder)
+        tool.load(song)
+        for _ in 0..<150 where tool.status == .loading { await pause(0.1) }
+        let now = tool.currentLines(at: info.position())
+        report("the lyrics tool shows words in time for what's playing", tool.status == .synced,
+               "\(tool.status), \(tool.source ?? "-"), line \(now.index.map(String.init) ?? "-") of \(tool.lines.count)")
+    }
+
+    /// YouTube Music's own lyrics, offline: its answers as its player gets them, made up here.
+    private static func youTubeMusicLyricsTests() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockLyricsProtocol.self]
+        let session = URLSession(configuration: config)
+        let youTube = YouTubeMusicLyrics(session: session)
+        func json(_ object: Any) -> Data { try! JSONSerialization.data(withJSONObject: object) }
+        func runs(_ text: String...) -> [String: Any] { ["runs": text.map { ["text": $0] }] }
+        func song(_ id: String, _ title: String, _ artist: String, _ length: String) -> [String: Any] {
+            ["musicResponsiveListItemRenderer": [
+                "playlistItemData": ["videoId": id],
+                "flexColumns": [["musicResponsiveListItemFlexColumnRenderer": ["text": runs(title)]],
+                                ["musicResponsiveListItemFlexColumnRenderer": ["text": runs(artist, " • ", "Roads", " • ", length)]]]]]
+        }
+        func search(_ songs: [[String: Any]]) -> Data {
+            json(["contents": ["tabbedSearchResultsRenderer": ["tabs": [["tabRenderer": ["content": ["sectionListRenderer": [
+                "contents": [["musicShelfRenderer": ["contents": songs]]]]]]]]]]])
+        }
+        func watch(_ id: String, _ title: String, _ length: String, lyrics: Bool = true) -> Data {
+            var tabs: [[String: Any]] = [["tabRenderer": ["content": ["musicQueueRenderer": ["content": ["playlistPanelRenderer": ["contents": [
+                ["playlistPanelVideoRenderer": ["videoId": id, "selected": true, "title": runs(title), "lengthText": runs(length),
+                                                "shortBylineText": runs("The Testers")]]]]]]]]]]
+            if lyrics { tabs.append(["tabRenderer": ["endpoint": ["browseEndpoint": ["browseId": "MPLYt_\(id)"]]]]) }
+            return json(["contents": ["singleColumnMusicWatchNextResultsRenderer": ["tabbedRenderer": ["watchNextTabbedResultsRenderer": ["tabs": tabs]]]]])
+        }
+        let timed = json(["contents": ["elementRenderer": ["newElement": ["type": ["componentType": ["model": ["timedLyricsModel": ["lyricsData": [
+            "timedLyricsData": [["lyricLine": "One", "cueRange": ["startTimeMilliseconds": "500", "endTimeMilliseconds": "2900"]],
+                                ["lyricLine": "Two", "cueRange": ["startTimeMilliseconds": "3000", "endTimeMilliseconds": "5000"]]],
+            "sourceMessage": "Source: Musixmatch"]]]]]]]]])
+        let noTimed = json(["contents": ["elementRenderer": ["newElement": ["type": ["componentType": ["model": ["musicMessageModel": [:]]]]]]]])
+        let plain = json(["contents": ["sectionListRenderer": ["contents": [["musicDescriptionShelfRenderer": [
+            "description": runs("Plain one\nPlain two"), "footer": runs("Source: LyricFind")]]]]]])
+        struct Asked { var endpoint: String; var android: Bool; var body: [String: Any] }
+        nonisolated(unsafe) var asked: [Asked] = []
+        nonisolated(unsafe) var hasTimed = true
+        func answer(_ request: URLRequest) -> (Int, Data) {
+            guard let url = request.url, url.host == "music.youtube.com" else { return (404, Data()) }
+            let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            let android = request.value(forHTTPHeaderField: "User-Agent")?.contains("android") == true
+            let endpoint = url.lastPathComponent
+            asked.append(Asked(endpoint: endpoint, android: android, body: body))
+            switch endpoint {
+            case "search":
+                return (200, search([song("live", "Night Drive (Live)", "The Testers", "5:20"), song("other", "Another Song", "The Testers", "3:20"),
+                                     song("cover", "Night Drive", "Someone Else", "3:21"), song("right", "Night Drive", "The Testers", "3:21")]))
+            case "next":
+                let id = body["videoId"] as? String ?? ""
+                return (200, id == "old" ? watch(id, "The Song Before", "4:00") : id == "bare" ? watch(id, "Night Drive", "3:20", lyrics: false)
+                        : watch(id, "Night Drive", "3:20"))
+            case "browse":
+                return (200, android ? (hasTimed ? timed : noTimed) : plain)
+            default:
+                return (404, Data())
+            }
+        }
+        MockLyricsProtocol.handler = answer
+        let nightDrive = LyricsClient.Song(title: "Night Drive", artist: "The Testers", album: "Roads", duration: 200)
+
+        let found = (try? await youTube.search(nightDrive)) ?? []
+        report("YouTube Music's search picks the song with the same title and length, by the same artist first",
+               found.map(\.videoID) == ["right", "cover"], found.map(\.videoID).joined(separator: ", "))
+
+        asked = []
+        let record = try? await youTube.fetch(nightDrive)
+        report("YouTube Music's timed lyrics are read, in seconds",
+               record?.synced == [LyricLine(time: 0.5, text: "One"), LyricLine(time: 3, text: "Two")], "\(record?.synced ?? [])")
+        report("they're credited to YouTube Music and where it got them", record?.source == "YouTube Music · Musixmatch", record?.source ?? "-")
+        report("timed lines are asked for the way YouTube Music's Android app asks",
+               asked.map(\.endpoint) == ["search", "next", "browse"] && asked.last?.android == true
+                   && asked.last?.body["browseId"] as? String == "MPLYt_right")
+        let sent = Set(asked.flatMap { $0.body.keys })
+        report("only the song's title and artist, a video and its lyrics are named in what's sent",
+               sent.isSubset(of: ["context", "query", "params", "videoId", "isAudioOnly", "browseId"])
+                   && asked.first?.body["query"] as? String == "Night Drive The Testers", sent.sorted().joined(separator: ", "))
+
+        asked = []
+        hasTimed = false
+        let plainRecord = try? await youTube.fetch(nightDrive)
+        report("without timed lines, YouTube Music's plain words are kept",
+               plainRecord?.synced.isEmpty == true && plainRecord?.plain == "Plain one\nPlain two"
+                   && plainRecord?.source == "YouTube Music · LyricFind" && asked.last?.android == false)
+        hasTimed = true
+
+        asked = []
+        let fromPage = try? await youTube.fetch(nightDrive, videoID: "page")
+        report("the video YouTube Music's page is playing is used when it's the song, with no search",
+               fromPage?.synced.isEmpty == false && !asked.contains { $0.endpoint == "search" }
+                   && asked.last?.body["browseId"] as? String == "MPLYt_page")
+        asked = []
+        _ = try? await youTube.fetch(nightDrive, videoID: "old")
+        report("a page still showing the song before is passed over for a search",
+               asked.contains { $0.endpoint == "search" } && asked.last?.body["browseId"] as? String == "MPLYt_right")
+        let bare = try? await youTube.fetch(nightDrive, videoID: "bare")
+        report("a song YouTube Music has no lyrics for comes back as not found", bare?.found == false)
+
+        report("YouTube Music's lengths, titles and page addresses are read",
+               YouTubeMusicLyrics.seconds("1:02:03") == 3723 && YouTubeMusicLyrics.seconds("3:45") == 225 && YouTubeMusicLyrics.seconds("2.7B plays") == nil
+                   && YouTubeMusicLyrics.sameTitle("Café (Live)", "cafe") && !YouTubeMusicLyrics.sameTitle("Night Drive", "Day Drive")
+                   && YouTubeMusicPage.videoID(from: URL(string: "https://music.youtube.com/watch?v=abc123&list=RD")!) == "abc123"
+                   && YouTubeMusicPage.videoID(from: URL(string: "https://www.youtube.com/watch?v=abc123")!) == nil)
+        report("YouTube Music players are told apart from other players",
+               MusicApps.isYouTubeMusic(bundleID: "com.github.th-ch.youtube-music") && !MusicApps.isYouTubeMusic(bundleID: "com.apple.Music")
+                   && !MusicApps.isYouTubeMusic(bundleID: "com.spotify.client"))
+
+        // The tool end to end: YouTube Music first, LRCLIB when it has no timed lines.
+        let settings = AppSettings.shared
+        let saved = settings.lyricsFromYouTubeMusic
+        defer { settings.lyricsFromYouTubeMusic = saved }
+        settings.lyricsFromYouTubeMusic = true
+        nonisolated(unsafe) var lrclibAsked = 0
+        MockLyricsProtocol.handler = { request in
+            if request.url?.host == "lrclib.net" {
+                lrclibAsked += 1
+                return request.url!.path.hasSuffix("/get") ? (200, json(["syncedLyrics": "[00:01.00]Open one\n[00:04.00]Open two"])) : (404, Data())
+            }
+            return answer(request)
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("NotchShelfYTLyrics-\(UUID().uuidString.prefix(6))")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let tool = LyricsTool()
+        tool.client = LyricsClient(session: session)
+        tool.youTubeMusic = youTube
+        tool.cache = LyricsCache(folder: folder)
+        tool.isYouTubeMusic = { $0 == "test.youtube.music" }
+        tool.pageVideo = { _ in nil }
+        func show(_ song: LyricsClient.Song) async -> String {
+            tool.load(nil)
+            tool.load(song)
+            for _ in 0..<30 where tool.status == .loading { await pause(0.1) }
+            return tool.currentLines(at: 1.2).current?.text ?? "-"
+        }
+        var playing = nightDrive
+        playing.player = "test.youtube.music"
+        lrclibAsked = 0
+        let fromYouTube = await show(playing)
+        report("with YouTube Music playing, its own timed lyrics show, and LRCLIB isn't asked",
+               fromYouTube == "One" && tool.source == "YouTube Music · Musixmatch" && lrclibAsked == 0, "\(fromYouTube), \(tool.source ?? "-")")
+        hasTimed = false
+        playing.title = "Night Drive "
+        let fromOpen = await show(playing)
+        report("when YouTube Music has only plain words, LRCLIB's timed lyrics show", fromOpen == "Open one" && tool.source == "LRCLIB",
+               "\(fromOpen), \(tool.source ?? "-")")
+        hasTimed = true
+        var other = nightDrive
+        other.title = "Night Drive  "
+        other.player = "com.spotify.client"
+        asked = []
+        let elsewhere = await show(other)
+        report("with another player, YouTube Music isn't asked", elsewhere == "Open one" && asked.isEmpty)
+        settings.lyricsFromYouTubeMusic = false
+        playing.title = "Night Drive   "
+        asked = []
+        let switchedOff = await show(playing)
+        report("with the setting off, YouTube Music isn't asked even while it plays", switchedOff == "Open one" && asked.isEmpty)
+        MockLyricsProtocol.handler = nil
+
+        // One real lookup, to be sure YouTube Music still answers the way the client expects.
+        do {
+            let live = try await YouTubeMusicLyrics().fetch(.init(title: "Bohemian Rhapsody", artist: "Queen", album: "", duration: 355))
+            report("YouTube Music answers with timed lyrics", live.synced.count > 20, "\(live.synced.count) lines, \(live.source ?? "-")")
+        } catch {
+            skip("YouTube Music answers with timed lyrics", "offline: \(error.localizedDescription)")
+        }
     }
 
     private static func lrcTests() {

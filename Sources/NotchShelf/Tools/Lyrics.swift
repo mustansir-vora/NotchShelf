@@ -59,11 +59,13 @@ enum LRCParser {
     }
 }
 
-/// What LRCLIB knows about a song, as cached on disk.
+/// What's known about a song's lyrics, as cached on disk.
 struct LyricsRecord: Codable, Equatable {
     var synced: [LyricLine]
     var plain: String
     var fetched: Date
+    /// Where the words came from: "LRCLIB", or "YouTube Music · Musixmatch".
+    var source: String? = nil
     var found: Bool { !synced.isEmpty || !plain.isEmpty }
 }
 
@@ -78,6 +80,8 @@ struct LyricsClient {
         var artist: String
         var album: String
         var duration: Double
+        /// The app playing it, so YouTube Music's own lyrics can be used when it's YouTube Music.
+        var player = ""
 
         var key: String { "\(title)|\(artist)|\(Int(duration.rounded()))".lowercased() }
     }
@@ -118,7 +122,7 @@ struct LyricsClient {
         let synced = LRCParser.parse(entry.syncedLyrics ?? "")
         let plain = entry.plainLyrics ?? ""
         guard !synced.isEmpty || !plain.isEmpty else { return nil }
-        return LyricsRecord(synced: synced, plain: plain, fetched: Date())
+        return LyricsRecord(synced: synced, plain: plain, fetched: Date(), source: "LRCLIB")
     }
 
     private func request(_ path: String, _ query: [URLQueryItem]) -> URLRequest {
@@ -158,8 +162,10 @@ struct LyricsClient {
                 artist = String(artist[..<range.lowerBound])
             }
         }
-        return Song(title: title.trimmingCharacters(in: .whitespaces), artist: artist.trimmingCharacters(in: .whitespaces),
-                    album: song.album, duration: song.duration)
+        var cleaned = song
+        cleaned.title = title.trimmingCharacters(in: .whitespaces)
+        cleaned.artist = artist.trimmingCharacters(in: .whitespaces)
+        return cleaned
     }
 }
 
@@ -186,7 +192,8 @@ struct LyricsCache {
     }
 }
 
-/// Synced lyrics for whatever is playing, shown on Home under the song.
+/// Synced lyrics for whatever is playing, shown on Home under the song. With YouTube Music
+/// playing, YouTube Music's own lyrics come first; LRCLIB has the rest.
 @MainActor
 final class LyricsTool: NotchTool {
     enum Status: Equatable { case idle, loading, synced, plainOnly, notFound, offline }
@@ -194,14 +201,20 @@ final class LyricsTool: NotchTool {
     @Published private(set) var status: Status = .idle
     @Published private(set) var lines: [LyricLine] = []
     @Published private(set) var song: LyricsClient.Song?
+    /// Where the words showing came from.
+    @Published private(set) var source: String?
     var client = LyricsClient()
+    var youTubeMusic = YouTubeMusicLyrics()
+    /// Whether a player is YouTube Music, and the video its page is playing: replaceable in tests.
+    var isYouTubeMusic: (String) -> Bool = { MusicApps.isYouTubeMusic(bundleID: $0) }
+    var pageVideo: @MainActor (String) -> String? = { YouTubeMusicPage.videoID(bundleID: $0) }
     var cache = LyricsCache()
     private var subscription: AnyCancellable?
     private var fetchTask: Task<Void, Never>?
 
     init() {
         super.init(id: "lyrics", title: "Synced lyrics", symbol: "quote.bubble.fill",
-                   summary: "Shows the words of the song in time on Home. Only the song's title, artist and length are sent to the free LRCLIB database.")
+                   summary: "Shows the words of the song in time on Home. With YouTube Music playing, they come from YouTube Music itself; otherwise only the song's title, artist and length are sent to the free LRCLIB database.")
     }
 
     override func start() {
@@ -209,7 +222,8 @@ final class LyricsTool: NotchTool {
         subscription = AppModel.shared.media.$info
             .map { info -> LyricsClient.Song? in
                 guard let info, !info.title.isEmpty else { return nil }
-                return LyricsClient.Song(title: info.title, artist: info.artist, album: info.album, duration: info.duration)
+                return LyricsClient.Song(title: info.title, artist: info.artist, album: info.album, duration: info.duration,
+                                         player: info.bundleID)
             }
             .removeDuplicates { $0?.key == $1?.key }
             .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
@@ -224,6 +238,7 @@ final class LyricsTool: NotchTool {
         lines = []
         status = .idle
         song = nil
+        source = nil
         super.stop()
     }
 
@@ -231,20 +246,26 @@ final class LyricsTool: NotchTool {
         fetchTask?.cancel()
         self.song = song
         lines = []
+        source = nil
         guard let song else {
             status = .idle
             return
         }
-        if let cached = cache.load(song.key) {
+        // YouTube Music playing: its own lyrics, for the video its page shows when it's this song.
+        let video = AppSettings.shared.lyricsFromYouTubeMusic && !song.player.isEmpty ? pageVideo(song.player) : nil
+        let fromYouTube = AppSettings.shared.lyricsFromYouTubeMusic && !song.player.isEmpty
+            && (video != nil || isYouTubeMusic(song.player))
+        let key = fromYouTube ? "youtube-music|" + song.key : song.key
+        if let cached = cache.load(key) {
             apply(cached)
             return
         }
         status = .loading
         fetchTask = Task {
             do {
-                let record = try await client.fetch(song)
+                let (record, keep) = fromYouTube ? try await fetchFromYouTubeMusic(song, videoID: video) : (try await client.fetch(song), true)
                 guard !Task.isCancelled, self.song?.key == song.key else { return }
-                cache.save(record, for: song.key)
+                if keep { cache.save(record, for: key) }
                 apply(record)
             } catch {
                 guard !Task.isCancelled else { return }
@@ -253,10 +274,32 @@ final class LyricsTool: NotchTool {
         }
     }
 
+    /// YouTube Music's timed lines; without them, LRCLIB's; else whatever plain words either has.
+    /// An answer is kept only if YouTube Music could be asked: a slip of the network there
+    /// shouldn't leave LRCLIB's "not found" cached for days.
+    private func fetchFromYouTubeMusic(_ song: LyricsClient.Song, videoID: String?) async throws -> (LyricsRecord, Bool) {
+        var youTube: LyricsRecord?
+        var asked = true
+        do { youTube = try await youTubeMusic.fetch(song, videoID: videoID) } catch { asked = false }
+        if let youTube, !youTube.synced.isEmpty { return (youTube, true) }
+        let open: LyricsRecord
+        do { open = try await client.fetch(song) } catch {
+            // Neither answered: offline, unless YouTube Music at least had plain words.
+            if let youTube { return (youTube, asked) }
+            throw error
+        }
+        if !open.synced.isEmpty { return (open, asked) }
+        if let youTube, youTube.found { return (youTube, asked) }
+        return (open, asked)
+    }
+
     private func apply(_ record: LyricsRecord) {
         lines = record.synced
+        source = record.found ? record.source : nil
         status = !record.synced.isEmpty ? .synced : !record.plain.isEmpty ? .plainOnly : .notFound
     }
+
+    override func makeSettings() -> AnyView? { AnyView(LyricsSettings()) }
 
     /// The line playing now, and the one after it.
     func currentLines(at position: Double) -> (current: LyricLine?, next: LyricLine?, index: Int?) {
@@ -270,6 +313,17 @@ final class LyricsTool: NotchTool {
 }
 
 // MARK: - Views
+
+private struct LyricsSettings: View {
+    @ObservedObject private var settings = AppSettings.shared
+
+    var body: some View {
+        Toggle(isOn: $settings.lyricsFromYouTubeMusic) {
+            Text("Use YouTube Music's own lyrics while it's playing")
+            Text("The lyrics YouTube Music shows, from LyricFind or Musixmatch, in time where it has them. The song's title and artist, or the video YouTube Music's page is playing, go to YouTube. These requests aren't a published YouTube API, so they may stop working; LRCLIB is used whenever YouTube Music has no timed words.")
+        }
+    }
+}
 
 /// The current line and the next one, sliding up as the song moves on.
 struct LyricsLines: View {

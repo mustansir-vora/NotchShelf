@@ -49,6 +49,24 @@ enum MusicApps {
         return apps.first
     }
 
+    /// Whether the app with this bundle ID is YouTube Music: a native desktop app, a web app
+    /// made from music.youtube.com, or an app with YouTube Music's name.
+    @MainActor static func isYouTubeMusic(bundleID: String) -> Bool {
+        if let known = youTubeMusicAnswers[bundleID] { return known }
+        var answer = nativeYouTubeMusic.contains(bundleID)
+        if !answer, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            let plist = url.appendingPathComponent("Contents/Info.plist")
+            let info = (try? Data(contentsOf: plist)).flatMap {
+                try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
+            }
+            answer = info.map(isYouTubeMusicWebApp) == true || youTubeMusicNames.contains(url.deletingPathExtension().lastPathComponent)
+        }
+        youTubeMusicAnswers[bundleID] = answer
+        return answer
+    }
+
+    @MainActor private static var youTubeMusicAnswers: [String: Bool] = [:]
+
     /// Whether an app's Info.plist describes a web app made from YouTube Music.
     static func isYouTubeMusicWebApp(_ info: [String: Any]) -> Bool {
         let manifest = info["Manifest"] as? [String: Any]
